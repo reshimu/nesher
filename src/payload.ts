@@ -275,10 +275,23 @@ interface Literal {
   text: string
   /** Up to 64 characters of the (masked) text in front of the literal. */
   before: string
+  /** Start of the statement the literal sits in (after the last ';'), 48 chars. */
+  head: string
 }
 
 const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
-  let main = ''
+  // Built as parts: slicing the tail of a growing concatenated string flattens it
+  // every time, which made 30,000 short literals quadratic.
+  const parts: string[] = []
+  let tail = '' // last 64 characters of main
+  let stmt = '' // first 64 characters of main after the last ';'
+  const append = (s: string): void => {
+    parts.push(s)
+    tail = (tail + s.slice(-64)).slice(-64)
+    const semi = s.lastIndexOf(';')
+    if (semi >= 0) stmt = s.slice(semi + 1, semi + 65)
+    else if (stmt.length < 64) stmt = (stmt + s).slice(0, 64)
+  }
   const lits: Literal[] = []
   let i = 0
   for (;;) {
@@ -290,7 +303,10 @@ const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
         break
       }
     }
-    if (q < 0) return { main: main + text.slice(i), lits }
+    if (q < 0) {
+      parts.push(text.slice(i))
+      return { main: parts.join(''), lits }
+    }
     const quote = text[q]!
     let close = -1
     for (let j = q + 1; j < text.length; j++) {
@@ -306,21 +322,23 @@ const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
     }
     if (close < 0) {
       // Unterminated: drop the quote character and keep scanning everything.
-      main += text.slice(i, q) + ' '
+      append(text.slice(i, q) + ' ')
       i = q + 1
       continue
     }
-    main += text.slice(i, q)
+    append(text.slice(i, q))
     const inner = text.slice(q + 1, close)
     if (/[\s;|&()<>`]/.test(inner) && inner.trim() !== '') {
-      lits.push({ text: inner, before: main.slice(-64) })
-      main += ` ${PLACEHOLDER} `
+      lits.push({ text: inner, before: tail, head: stmt.trimStart().slice(0, 48) })
+      append(` ${PLACEHOLDER} `)
     } else {
-      main += inner
+      append(inner)
     }
     i = close + 1
   }
 }
+
+const MAX_LITERAL_SCANS = 64
 
 // Words that hand the following quoted string to an interpreter.
 const LITERAL_EXEC = S('exec execute sp_executesql program format dblink_exec eval prepare')
@@ -662,17 +680,26 @@ const scanText = (raw: string, loose: boolean, depth = 0): { hit: PayloadHit | n
     readonly = true
   }
 
-  // Quoted literals, each on its own.
+  // Quoted literals, each on its own. Identical literals are scanned once; past
+  // MAX_LITERAL_SCANS the rest are scanned together (strict), so 30,000 quoted
+  // fragments cost one pass instead of 30,000.
   if (depth < 3) {
+    const seen = new Set<string>()
+    const rest: string[] = []
     for (const lit of lits) {
       const before = lastWords(lit.before, 4)
       const toInterpreter = before.some((w) => LITERAL_EXEC.has(w))
-      const ctxStmt = (lit.before.split(';').pop() ?? '').trim().replace(/^[(\s]+/, '')
+      const ctxStmt = lit.head.replace(/^[(\s]+/, '')
       // A value inside a SQL statement is data, unless the statement executes it.
       if (SQL_START.test(ctxStmt) && !/^(exec|execute|do|prepare|copy|begin)\b/.test(ctxStmt) && !toInterpreter) continue
       const asCommand = loose && (toInterpreter || before.some((w) => SHELL_WRAPPERS.has(w)))
-      hit = worse(hit, scanText(lit.text, asCommand, depth + 1).hit)
+      const key = (asCommand ? 'L' : 'S') + lit.text
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (seen.size > MAX_LITERAL_SCANS) rest.push(lit.text)
+      else hit = worse(hit, scanText(lit.text, asCommand, depth + 1).hit)
     }
+    if (rest.length > 0) hit = worse(hit, scanText(rest.join('\n'), false, 3).hit)
   }
   return { hit, readonly: !hit && sawCode && readonly }
 }
