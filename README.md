@@ -200,6 +200,9 @@ const nesher = new Nesher({
   not `command` / `sql` / `query` / `script` / `input` / `payload` / `params`) to avoid that.
 - **Destructive payloads recognised** include, besides DROP / TRUNCATE / unrestricted
   DELETE and UPDATE: `COPY ... TO PROGRAM`, `MERGE ... THEN DELETE`, Mongo `remove({})` / `deleteMany` / unfiltered `findOneAndDelete`, Cypher `DETACH DELETE` / unfiltered `MATCH ... DELETE`, GraphQL mutations whose field starts with delete / remove / destroy / purge / drop / wipe, `curl ... | sudo -E bash`, `bash <(curl ...)`, truncating redirections (`> prod.db`, `: > f`), `terraform apply -destroy`, `--delete` sync flags (`aws s3 sync`, `rsync`), namespaced destroy subcommands (`heroku apps:destroy`), database resets (`supabase db reset`), `docker compose down -v`, `git update-ref -d`, `git reflog expire`, every `git push --force*`, and HTTP DELETE via `X-HTTP-Method-Override` or `?_method=DELETE`.
+  Windows `cmd` / PowerShell forms (`rd /s`, `del /s /q`, `Remove-Item -Recurse` and the `ri` / `rm` / `del` / `rd` aliases with `-r` / `-fo`, `format D:`, `taskkill /f`, `vssadmin delete shadows`, `reg delete`, `net user ... /delete`, `sc delete`, `cipher /w`, `Format-Volume`, `Clear-Disk`)
+  need their switches and so are caught in any code-carrying argument, whatever the
+  tool is called; `process` (`start_process`, `interact_with_process`) is an executor word.
 - **`classify()` never throws.** Input it cannot inspect is CRITICAL with
   `matchedPattern: 'invalid-input'`, a pattern that throws gives `'pattern-error'`,
   and a payload too large or deeply nested to scan gives `'payload-uninspectable'`.

@@ -216,6 +216,30 @@ describe('review round 2', () => {
     below({ action: 'graphql', query: 'mutation { createUser(name: "x") { id } }' }, 'CRITICAL')
   })
 
+  it('R-F4 Windows / PowerShell destruction is caught, also for tools not named as executors', () => {
+    const cmds = [
+      'cmd /c rd /s /q C:\\data',
+      'powershell Remove-Item -Recurse -Force C:\\Users',
+      'del /f /s /q C:\\*',
+      'format D: /q /y',
+      'taskkill /F /IM postgres.exe',
+      'ri -r -fo C:\\data',
+      'vssadmin delete shadows /all /quiet',
+      'reg delete HKLM\\Software /f',
+      'net user admin /delete',
+      'sc delete svc',
+      'cipher /w:C',
+      'powershell -c "Remove-Item -Recurse C:\\x"',
+    ]
+    for (const command of cmds) {
+      atLeast({ action: 'start_process', command }, 'CRITICAL')
+      atLeast({ action: 'interact_with_process', input: command }, 'CRITICAL')
+      // strict scan of a code-carrying argument of a tool that is not an executor
+      atLeast({ action: 'schedule_job', command }, 'CRITICAL')
+    }
+    below({ action: 'start_process', command: 'notepad.exe notes.txt' }, 'CRITICAL')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

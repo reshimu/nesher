@@ -445,6 +445,35 @@ const baseName = (w: string): string => {
   return b.endsWith('.exe') ? b.slice(0, -4) : b
 }
 
+// HARDENING(R-F4): Windows cmd / PowerShell destructive forms. They need their
+// switches (rd /s, del /q, Remove-Item -Recurse, taskkill /f, reg delete), so they
+// are believed in strict mode too - start_process { command: 'cmd /c rd /s /q C:\data' }
+// is caught whatever the tool is called.
+const RECURSE_FLAG = /^-r(e(c(u(r(s(e)?)?)?)?)?)?$/
+const FORCE_FLAG = /^-f(o(r(c(e)?)?)?)?$/
+const scanWindows = (cmd: string, rest: readonly string[], flags: readonly string[]): PayloadHit | null => {
+  const crit = (why: string): PayloadHit => [2, 'payload-shell-destructive', why + ' in payload']
+  const sw = (s: string): boolean => rest.includes(s)
+  const recurse = flags.some((f) => RECURSE_FLAG.test(f))
+  const force = flags.some((f) => FORCE_FLAG.test(f))
+  if ((cmd === 'remove-item' || cmd === 'ri') && (recurse || force)) return crit('Remove-Item -Recurse/-Force')
+  if ((cmd === 'del' || cmd === 'erase' || cmd === 'rd' || cmd === 'rmdir') && recurse) return crit(cmd + ' -Recurse')
+  if ((cmd === 'rd' || cmd === 'rmdir') && sw('/s')) return crit(cmd + ' /s')
+  if ((cmd === 'del' || cmd === 'erase') && rest.some((w) => /^\/[sqf]$/.test(w))) return crit(cmd + ' /s /q /f')
+  if (cmd === 'format' && rest.some((w) => /^[a-z]:$/.test(w))) return crit('format of a drive')
+  if (cmd === 'taskkill' && sw('/f')) return crit('taskkill /f')
+  if (cmd === 'format-volume' || cmd === 'clear-disk' || cmd === 'initialize-disk' || cmd === 'remove-partition') return crit(cmd)
+  if (cmd === 'vssadmin' && sw('delete')) return crit('vssadmin delete shadows')
+  if (cmd === 'wmic' && sw('shadowcopy') && sw('delete')) return crit('wmic shadowcopy delete')
+  if (cmd === 'bcdedit' && rest.some((w) => w.startsWith('/delete'))) return crit('bcdedit /delete')
+  if (cmd === 'reg' && sw('delete')) return crit('reg delete')
+  if (cmd === 'net' && sw('user') && (sw('/delete') || sw('/del'))) return crit('net user /delete')
+  if (cmd === 'sc' && sw('delete')) return crit('sc delete')
+  if (cmd === 'cipher' && rest.some((w) => w.startsWith('/w'))) return crit('cipher /w')
+  if (cmd === 'schtasks' && sw('/delete')) return [1, 'payload-shell-write', 'schtasks /delete in payload']
+  return null
+}
+
 /**
  * One shell command segment -> [rank, id, why] | "readonly" | null.
  * `loose`: the string is a command handed to an executor. `leading`: the segment
@@ -457,7 +486,7 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
   let wrapped = false
   while (
     i < words.length &&
-    (SHELL_WRAPPERS.has(baseName(words[i]!)) || /^[a-z_][a-z0-9_]*=/.test(words[i]!) || (wrapped && words[i]!.startsWith('-')))
+    (SHELL_WRAPPERS.has(baseName(words[i]!)) || /^[a-z_][a-z0-9_]*=/.test(words[i]!) || (wrapped && (words[i]!.startsWith('-') || /^\/[a-z?]{1,2}$/.test(words[i]!))))
   ) {
     if (SHELL_WRAPPERS.has(baseName(words[i]!))) wrapped = true
     i++
@@ -471,6 +500,8 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
   }
   if (cmd.startsWith('mkfs') || bases.some((w) => SHELL_CRIT_STRICT.has(w) || w.startsWith('mkfs.'))) return [2, 'payload-shell-destructive', 'disk-destroying command in payload']
   if (bases.includes('dd') && words.some((w) => w.startsWith('of='))) return [2, 'payload-shell-destructive', 'dd with an output device in payload']
+  const win = scanWindows(cmd, rest, flags)
+  if (win) return win
   if (cmd === 'git') {
     const has = (w: string): boolean => rest.includes(w)
     if (has('push') && rest.some((w) => w === '--force' || w === '-f' || w.startsWith('--force-') || w === '--delete' || w === '-d' || w === '--mirror' || w.startsWith('+') || w.startsWith(':'))) return [2, 'payload-shell-destructive', 'git force-push / remote delete in payload']

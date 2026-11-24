@@ -149,7 +149,9 @@ const MUTATING = new Set<string>([...WRITE_VERBS, ...S('delete remove destroy dr
 // HARDENING(F01): tool names that carry their real payload somewhere else.
 // HARDENING(R-FP1): 'request' (create_pull_request, request_review) and 'code'
 // (get_code_scanning_alert, code_review) are nouns far more often than executors.
-const EXECUTORS = S('exec execute run eval evaluate shell bash sh zsh cmd command powershell pwsh terminal console script sql query select psql mysql sqlite mongo mongosh redis cypher graphql ssh kubectl terraform git docker aws gcloud az helm http https curl wget api call invoke rpc python node js javascript interpreter repl subprocess spawn system raw statement mutation fetch')
+// HARDENING(R-F4): 'process' (start_process, interact_with_process) joins
+// command / terminal / powershell / cmd.
+const EXECUTORS = S('exec execute run eval evaluate shell bash sh zsh cmd command powershell pwsh terminal console process script sql query select psql mysql sqlite mongo mongosh redis cypher graphql ssh kubectl terraform git docker aws gcloud az helm http https curl wget api call invoke rpc python node js javascript interpreter repl subprocess spawn system raw statement mutation fetch')
 const DEL_STEMS = ['delete', 'remove', 'destroy', 'deletion', 'removal']
 const PROD_TOKENS = S('production prod prd live')
 const ALL_TOKENS = S('all everything everyone everybody')
