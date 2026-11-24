@@ -143,6 +143,14 @@ export interface ClassificationResult {
    */
   estimatedBlastRadius: number | null
 
+  /**
+   * HARDENING(R-S1, additive): deeply frozen copy of the action exactly as it was
+   * classified (each field read once, bounded). `action` above is the caller's own
+   * object and can be changed after classification; this cannot. null when the
+   * input could not be read at all. Read-only.
+   */
+  readonly classified?: Readonly<ActionInput> | null
+
   /** Wall-clock time taken to classify, in milliseconds. 0 when `deterministic` is set. */
   durationMs: number
 
@@ -312,5 +320,9 @@ export interface NesherConfig {
    * Called for every classification regardless of level.
    * Useful for audit logging.
    */
-  auditLog?: (result: ClassificationResult) => void | Promise<void>
+  auditLog?: (
+    result: ClassificationResult,
+    /** HARDENING(R-S1): the frozen snapshot that was classified (same as result.classified). */
+    classified: Readonly<ActionInput> | null
+  ) => void | Promise<void>
 }

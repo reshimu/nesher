@@ -32,7 +32,7 @@ import {
   normText,
   tokenize,
 } from './patterns.js'
-import { scanPayload } from './payload.js'
+import { scanPayload, snapshotAction } from './payload.js'
 import type { ActionSnapshot, PayloadScan } from './payload.js'
 
 // ─── Risk Level Ordering ──────────────────────────────────────────────────────
@@ -216,7 +216,6 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // Read each caller-controlled field exactly once into a private snapshot, so a
   // getter cannot show one value to the patterns and another to the audit trail.
   const rawAction = action.action
-  const rawContext = action.context
   if (typeof rawAction !== 'string' || rawAction.trim() === '') {
     return failClosed(action, opts, start, 'Action name is missing or not a string \u2014 failing closed.')
   }
@@ -231,12 +230,13 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
 
   const thresholds = resolveThresholds(opts.thresholds)
   const patterns: IrreversibilityPattern[] = Array.isArray(opts.patterns) ? opts.patterns : defaultPatterns
-  const context = isObj(rawContext) && !Array.isArray(rawContext) ? { ...rawContext } : undefined
-  const snap: ActionSnapshot = { ...action, action: rawAction, target: action.target, context }
-  if (thresholds.environment !== undefined) snap.context = { ...context, environment: thresholds.environment }
-  // Patterns are typed against ActionInput; the snapshot is a shallow copy of
+  // HARDENING(R-D2,R-S1): one bounded, frozen copy; every field read once.
+  const built = snapshotAction(action, rawAction, thresholds.environment)
+  const snap: ActionSnapshot = built.snap
+  // Patterns are typed against ActionInput; the snapshot is a frozen copy of
   // the caller's object with `action` known to be a string.
   const snapInput = snap as unknown as ActionInput
+  const classified = snapInput
 
   const x = analyze(snap)
   x.trust = thresholds.trustCallerContext
@@ -244,7 +244,13 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   ANALYSIS.set(snap, x)
   const ctx = ctxOf(snap)
   let payload: PayloadScan | undefined
-  const getPayload = (): PayloadScan => payload ?? (payload = scanPayload(snap, x.executor))
+  const getPayload = (): PayloadScan => {
+    if (payload) return payload
+    payload = scanPayload(snap, x.executor)
+    // HARDENING(R-D2): a snapshot cut short where a command could hide is uninspectable.
+    if (built.hardTruncated || built.partialCode || (x.executor && built.partialData)) payload.truncated = true
+    return payload
+  }
   const blastRadius = x.blast.n
 
   // ── 1. Blocklist check ────────────────────────────────────────────────────
@@ -279,6 +285,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
           estimatedBlastRadius: blastRadius,
           start,
           opts,
+          classified,
         })
       }
     }
@@ -527,6 +534,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
     estimatedBlastRadius: blastRadius,
     start,
     opts,
+    classified,
   })
 }
 
@@ -545,11 +553,12 @@ function buildResult(params: {
   estimatedBlastRadius: number | null
   start: number
   opts: ClassifyOptions
+  classified?: ActionInput | null
 }): ClassificationResult {
   // HARDENING(F19): with `deterministic: true` the two wall-clock fields are
   // neutralised so identical inputs give byte-identical results.
   const deterministic = params.opts.deterministic === true
-  return {
+  const result: ClassificationResult = {
     // The caller's own object, by reference (as in 0.1.0), even when malformed.
     action: params.action as ActionInput,
     level: params.level,
@@ -569,4 +578,14 @@ function buildResult(params: {
         : ''
       : new Date().toISOString(),
   }
+  // HARDENING(R-S1): the frozen snapshot that was actually classified. result.action
+  // stays the caller's object (0.1.0 compatibility), which a callback can mutate;
+  // this property is read-only and its value is deeply frozen.
+  Object.defineProperty(result, 'classified', {
+    value: params.classified ?? null,
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  })
+  return result
 }

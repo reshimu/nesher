@@ -91,8 +91,11 @@ export class Nesher {
     const result = this.classify(action)
 
     // Always run audit log first
+    // HARDENING(R-S1): the audit log also receives the frozen snapshot that was
+    // classified, as its own argument, so a later callback that mutates
+    // result.action (the caller's object) cannot rewrite what was logged.
     if (this.config.auditLog) {
-      await this.config.auditLog(result)
+      await this.config.auditLog(result, result.classified ?? null)
     }
 
     switch (result.level) {

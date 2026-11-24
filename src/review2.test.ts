@@ -54,4 +54,51 @@ describe('review round 2', () => {
       expect(r!.level).toBe('CRITICAL')
     }
   })
+
+  it('R-D2 a huge key count is bounded and fails closed instead of tokenising every key', () => {
+    const ctx: Record<string, number> = {}
+    for (let i = 0; i < 20000; i++) ctx[`rowCountForShard${i}`] = 1
+    const t = performance.now()
+    const r = is({ action: 'update_x', context: ctx }, 'CRITICAL')
+    expect(r.matchedPattern).toBe('payload-uninspectable')
+    const top: Record<string, unknown> = { action: 'update_x' }
+    for (let i = 0; i < 20000; i++) top[`k${i}`] = 1
+    is(top, 'CRITICAL')
+    expect(performance.now() - t).toBeLessThan(500)
+    // a long array keeps its length for the blast radius but is not copied in full
+    const ids = new Array<number>(1e6).fill(1)
+    const del = is({ action: 'delete_records', target: 'rows', context: { ids } }, 'CRITICAL')
+    expect(del.estimatedBlastRadius).toBe(1e6)
+    // 8 KB keys are not tokenised as count candidates
+    const long: Record<string, number> = {}
+    for (let i = 0; i < 2000; i++) long['aB'.repeat(4000) + i] = 1
+    const t2 = performance.now()
+    run({ action: 'update_x', context: long })
+    expect(performance.now() - t2).toBeLessThan(300)
+  })
+
+  it('R-S1 result.classified is a frozen copy of what was classified; the audit log gets it', async () => {
+    let k = 0
+    const tricky = { action: 'update_record', get target(): string { return k++ === 0 ? 'DROP TABLE users' : 'harmless' } }
+    const r = classify(tricky as ActionInput)
+    expect(k, 'target getter read exactly once').toBe(1)
+    expect(r.classified?.target).toBe('DROP TABLE users')
+    expect(Object.isFrozen(r.classified)).toBe(true)
+    const withCtx = classify({ action: 'update_record', target: 'x', context: { nested: { a: [1, 2] } } })
+    const ctx = withCtx.classified?.context as { nested: { a: number[] } }
+    expect(Object.isFrozen(ctx)).toBe(true)
+    expect(Object.isFrozen(ctx.nested.a)).toBe(true)
+    expect(() => { (withCtx as { classified: unknown }).classified = null }).toThrow()
+    // a callback mutating result.action cannot rewrite what the audit log received
+    let seen: Readonly<ActionInput> | null = null
+    const n = new Nesher({
+      auditLog: (_res, classified) => { seen = classified },
+      onCaution: async (res) => { (res.action as { target: string }).target = 'mutated'; return true },
+    })
+    const act = { action: 'update_record', target: 'orig' }
+    await n.intercept(act)
+    expect(seen).not.toBeNull()
+    expect(seen!.target).toBe('orig')
+    expect(classify({} as ActionInput).classified).toBeNull()
+  })
 })

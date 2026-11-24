@@ -206,6 +206,9 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
   let n: number | null = null
   let malformed = false
   for (const key of Object.keys(c)) {
+    // HARDENING(R-D2): no count-like key is 64 characters long; tokenising 8 KB
+    // camelCase keys was the cost of the key-count DoS.
+    if (key.length > 64) continue
     const kt = tokenize(key)
     const isCount = key === 'count'
     const lower = key.toLowerCase()

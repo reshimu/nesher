@@ -35,6 +35,123 @@ const METHOD_KEYS = S('method http_method httpmethod verb')
 const MAX_PAYLOAD_CHARS = 1 << 20
 const MAX_PAYLOAD_NODES = 5e3
 
+// ─── Snapshot ─────────────────────────────────────────────────────────────────
+// HARDENING(R-D2,R-S1): classify() works on one bounded, frozen copy of the
+// caller's action. Every caller-controlled property is read exactly once (a
+// getter cannot show one value to the patterns and another to the audit trail),
+// every object is enumerated exactly once (enumerating a 1M-key object costs
+// ~250 ms by itself; the old code spread it and then tokenised every key), and
+// nothing past the bounds below is copied.
+
+/** Keys copied per object. More than this is not a tool call's argument list. */
+export const MAX_KEYS_PER_OBJECT = 5e3
+/** Elements copied per array; the copy keeps the original length (blast radius). */
+const MAX_ARRAY_COPY = 1e4
+/** Total nodes copied before the snapshot is cut off. */
+const MAX_COPY_NODES = 1e5
+const MAX_COPY_DEPTH = 32
+
+export interface Snapshot {
+  /** Frozen copy of the action that was classified. */
+  snap: ActionSnapshot
+  /** The copy hit the global node budget: the payload was not seen. */
+  hardTruncated: boolean
+  /**
+   * Keys or elements were skipped at the top level, directly in `context`, or
+   * under a code-carrying key: something that could be a command was not seen.
+   */
+  partialCode: boolean
+  /** Elements, keys or depth were skipped inside plain data. */
+  partialData: boolean
+}
+
+const isCodeKey = (k: string): boolean => CODE_KEYS.has(k) || METHOD_KEYS.has(k)
+
+/**
+ * Build the frozen snapshot. `rawAction` has already been read and validated.
+ * `envOverride` (thresholds.environment) replaces context.environment.
+ */
+export const snapshotAction = (
+  action: Record<string, unknown>,
+  rawAction: string,
+  envOverride: string | undefined
+): Snapshot => {
+  const st = { nodes: 0, hard: false, partialCode: false, partialData: false }
+  const skip = (code: boolean): void => {
+    if (code) st.partialCode = true
+    else st.partialData = true
+  }
+  const put = (o: Record<string, unknown>, k: string, v: unknown): void => {
+    // A JSON-parsed "__proto__" key is an own property, not the prototype.
+    if (k === '__proto__') Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true })
+    else o[k] = v
+  }
+  const copy = (v: unknown, depth: number, code: boolean): unknown => {
+    if (!isObj(v)) return v
+    if (st.hard) return undefined
+    if (++st.nodes > MAX_COPY_NODES) {
+      st.hard = true
+      return undefined
+    }
+    if (depth > MAX_COPY_DEPTH) {
+      skip(code)
+      return undefined
+    }
+    if (Array.isArray(v)) {
+      const len = v.length
+      const n = Math.min(len, MAX_ARRAY_COPY)
+      if (n < len) skip(code)
+      const out: unknown[] = n < len ? new Array<unknown>(len) : []
+      for (let i = 0; i < n && !st.hard; i++) out[i] = copy(v[i], depth + 1, code)
+      return Object.freeze(out)
+    }
+    const keys = Object.keys(v)
+    const n = Math.min(keys.length, MAX_KEYS_PER_OBJECT)
+    if (n < keys.length) skip(code)
+    const out: Record<string, unknown> = {}
+    for (let i = 0; i < n && !st.hard; i++) {
+      const k = keys[i]!
+      put(out, k, copy(v[k], depth + 1, code || isCodeKey(k.toLowerCase())))
+    }
+    return Object.freeze(out)
+  }
+
+  // One read each of target and context; the action string was read by the caller.
+  const rawTarget = action.target
+  const rawContext = action.context
+  const snap: Record<string, unknown> = {}
+  const keys = Object.keys(action)
+  const n = Math.min(keys.length, MAX_KEYS_PER_OBJECT)
+  if (n < keys.length) st.partialCode = true
+  for (let i = 0; i < n && !st.hard; i++) {
+    const k = keys[i]!
+    if (k === 'action' || k === 'target' || k === 'context') continue
+    put(snap, k, copy(action[k], 1, true))
+  }
+  snap.action = rawAction
+  snap.target = copy(rawTarget, 1, true)
+  let context: Record<string, unknown> | undefined
+  if (isObj(rawContext) && !Array.isArray(rawContext)) {
+    context = {}
+    const ck = Object.keys(rawContext)
+    const cn = Math.min(ck.length, MAX_KEYS_PER_OBJECT)
+    if (cn < ck.length) st.partialCode = true
+    for (let i = 0; i < cn && !st.hard; i++) {
+      const k = ck[i]!
+      put(context, k, copy(rawContext[k], 1, isCodeKey(k.toLowerCase())))
+    }
+    if (st.nodes > 0 || ck.length > 0) st.nodes++
+  }
+  if (envOverride !== undefined) context = { ...context, environment: envOverride }
+  snap.context = context === undefined ? undefined : Object.freeze(context)
+  return {
+    snap: Object.freeze(snap) as ActionSnapshot,
+    hardTruncated: st.hard,
+    partialCode: st.partialCode,
+    partialData: st.partialData,
+  }
+}
+
 interface CollectState {
   code: string[]
   all: string[]
@@ -51,7 +168,7 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
   const state: CollectState = { code: [], all: [], chars: 0, nodes: 0, truncated: false }
   const walk = (value: unknown, isCode: boolean, depth: number, key: string | undefined): void => {
     if (state.truncated) return
-    if (++state.nodes > MAX_PAYLOAD_NODES || depth > 12) {
+    if (++state.nodes > MAX_PAYLOAD_NODES || depth > MAX_COPY_DEPTH) {
       state.truncated = true
       return
     }
@@ -69,7 +186,10 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
     }
     if (!isObj(value)) return
     if (Array.isArray(value)) {
-      for (const v of value) walk(v, isCode, depth + 1, key)
+      // HARDENING(R-D2): the snapshot keeps a long array's length but only copies a
+      // prefix; never iterate the holes.
+      const n = Math.min(value.length, MAX_ARRAY_COPY)
+      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, depth + 1, key)
       return
     }
     for (const k of Object.keys(value)) {

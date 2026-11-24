@@ -191,6 +191,13 @@ const nesher = new Nesher({
   the two hard blocks (priority 1.5) instead of behind every built-in.
 - **Reproducible verdicts:** `classify(action, { deterministic: true })` (or
   `new Nesher({ deterministic: true })`) sets `durationMs: 0` and `timestamp: ''`.
+- **What was classified is what is logged.** Each field of the action is read exactly
+  once into a bounded, deeply frozen copy, exposed as `result.classified` (read-only)
+  and passed to `auditLog` as its second argument. `result.action` is still the
+  caller's own object, which a callback or a getter can change after the fact; audit
+  `result.classified`. The copy is bounded (5,000 keys per object, 10,000 elements per
+  array, 100,000 nodes, depth 32): an action with more top-level or `context` keys than
+  that, or a cut-off executor payload, is CRITICAL `payload-uninspectable`.
 - **Known limits:** this is a lexical classifier. It cannot see through
   variables, encodings or stored procedures (`a=rm; $a -rf /`, `SELECT wipe()`),
   cannot verify a self-reported `count`, and judges a tool by its name when the
@@ -244,6 +251,7 @@ interface ClassificationResult {
   toolRiskCategory: string        // e.g. 'SCHEMA_CHANGE', 'DATA_DESTRUCTION', 'FINANCIAL'
   rollbackPath: string | null     // null = no known way back
   estimatedBlastRadius: number | null  // largest caller-reported count, if any
+  classified: Readonly<ActionInput> | null // frozen copy of exactly what was classified
   durationMs: number
   timestamp: string           // ISO 8601
 }
@@ -265,7 +273,7 @@ interface NesherConfig {
   onCaution?: (result: ClassificationResult) => boolean | Promise<boolean>
   onCritical?: (result: ClassificationResult) => boolean | Promise<boolean>
   onBlocked?: (result: ClassificationResult) => void | Promise<void>
-  auditLog?: (result: ClassificationResult) => void | Promise<void>
+  auditLog?: (result: ClassificationResult, classified: Readonly<ActionInput> | null) => void | Promise<void>
 }
 ```
 
