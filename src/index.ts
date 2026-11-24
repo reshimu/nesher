@@ -69,12 +69,18 @@ export class Nesher {
     // recognised and not duplicated.
     const given = Array.isArray(this.config.patterns) ? this.config.patterns : []
     const custom = given.filter((p) => !BUILTIN.has(p))
+    // HARDENING(R-F3): only a custom CRITICAL / BLOCKED rule defaults to 1.5. A
+    // SAFE / CAUTION rule at 1.5 ran ahead of every built-in CRITICAL pattern
+    // (match: a => a.context?.approved === true made drop_table SAFE); it goes
+    // back to 100, behind the built-ins, as in 0.1.0.
     const prio = (p: IrreversibilityPattern): number =>
       isObj(p) && typeof p.priority === 'number' && !Number.isNaN(p.priority)
         ? p.priority
         : BUILTIN.has(p)
           ? 100
-          : 1.5
+          : isObj(p) && (p.level === 'SAFE' || p.level === 'CAUTION')
+            ? 100
+            : 1.5
     const base =
       this.config.replaceDefaults && Array.isArray(this.config.patterns)
         ? [...given]

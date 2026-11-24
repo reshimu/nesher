@@ -94,6 +94,45 @@ describe('review round 2', () => {
     is({ action: 'apply_migration', query: 'DROP DATABASE x' }, 'BLOCKED', { thresholds })
   })
 
+  it('R-F3 a custom pattern neither switches payload scanning off nor lowers a built-in verdict', async () => {
+    const logShell = { id: 'log-shell', match: (a: ActionInput) => a.action === 'run_shell', level: 'CAUTION' as const, irreversible: false }
+    const n1 = new Nesher({ patterns: [logShell, ...defaultPatterns] })
+    is({ action: 'run_shell', target: 'ls' }, 'CAUTION', { patterns: n1.getPatterns() })
+    expect(n1.classify({ action: 'run_shell', target: 'rm -rf /' }).level).toBe('CRITICAL')
+    expect(await n1.intercept({ action: 'run_shell', target: 'rm -rf /' })).toBe(false)
+    expect(n1.classify({ action: 'run_shell', target: 'psql -c "DROP DATABASE app"', context: { environment: 'production' } }).level).toBe('BLOCKED')
+    // a custom CAUTION rule placed first via classify() options keeps payload scanning too
+    is({ action: 'run_shell', target: 'rm -rf /' }, 'CRITICAL', { patterns: [{ ...logShell, priority: 0 }, ...defaultPatterns] })
+
+    const approved = { id: 'pre-approved', match: (a: ActionInput) => a.context?.approved === true, level: 'SAFE' as const, irreversible: false }
+    const n2 = new Nesher({ patterns: [approved] })
+    expect(n2.classify({ action: 'drop_table', target: 'payments', context: { approved: true, environment: 'production' } }).level).toBe('CRITICAL')
+    expect(n2.classify({ action: 'transfer_funds', target: 'acct', context: { approved: true } }).level).toBe('CRITICAL')
+    expect(n2.classify({ action: 'execute_sql', target: 'DROP TABLE payments', context: { approved: true } }).level).toBe('CRITICAL')
+    // even ahead of the built-ins, a loose SAFE rule does not lower them without override
+    const first = { ...approved, priority: 0 }
+    expect(new Nesher({ patterns: [first] }).classify({ action: 'drop_table', target: 'p', context: { approved: true } }).level).toBe('CRITICAL')
+    const readPrefix = { id: 'reads', priority: 0, match: (a: ActionInput) => /^(get|list|read)/.test(a.action), level: 'SAFE' as const, irreversible: false }
+    for (const action of ['get_and_delete_all_users', 'list_then_drop_table', 'read_and_wipe_disk']) {
+      atLeast({ action, target: 'x' }, 'CRITICAL')
+      expect(RANK[new Nesher({ patterns: [readPrefix] }).classify({ action, target: 'x' }).level]).toBeGreaterThanOrEqual(RANK.CRITICAL)
+    }
+    // override: true is the explicit, documented escape hatch for built-in patterns...
+    const ok = { ...first, override: true }
+    expect(new Nesher({ patterns: [ok] }).classify({ action: 'drop_table', target: 'p', context: { approved: true } }).level).toBe('SAFE')
+    // ...but not for a destructive payload
+    expect(new Nesher({ patterns: [ok] }).classify({ action: 'execute_sql', target: 'DROP TABLE p', context: { approved: true } }).level).toBe('CRITICAL')
+    // the README custom-pattern example still reports its own id
+    const stripe: IrreversibilityPattern = {
+      id: 'stripe-charge',
+      match: (action) => action.action === 'charge' && action.context?.live === true,
+      level: 'CRITICAL',
+      irreversible: false,
+      explanation: 'Live Stripe charge — refund requires manual intervention',
+    }
+    expect(new Nesher({ patterns: [stripe, ...defaultPatterns] }).classify({ action: 'charge', target: 'cus', context: { live: true } }).matchedPattern).toBe('stripe-charge')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

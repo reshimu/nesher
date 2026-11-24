@@ -206,11 +206,22 @@ export interface IrreversibilityPattern {
   /**
    * Lower numbers are evaluated first. Built-in BLOCKED patterns run at
    * priority 0 and 1.
-   * HARDENING: a custom pattern given to `new Nesher()` without a priority now
-   * defaults to 1.5 (after the hard blocks, before every other built-in)
-   * instead of 100, where the built-in read pattern at 90 shadowed it.
+   * HARDENING: a custom pattern given to `new Nesher()` without a priority
+   * defaults to 1.5 (after the hard blocks, before every other built-in) when its
+   * level is CRITICAL or BLOCKED, and to 100 (after the built-ins, as in 0.1.0)
+   * when it is SAFE or CAUTION (HARDENING(R-F3)): a loose custom SAFE rule no
+   * longer runs ahead of the built-in CRITICAL patterns.
    */
   priority?: number
+
+  /**
+   * HARDENING(R-F3, additive). DANGEROUS. A custom pattern that matches is never
+   * allowed to LOWER the verdict of a built-in pattern that also matches (the
+   * higher level wins) unless it sets `override: true`. Payload findings
+   * (destructive SQL / shell in the arguments) are applied even then. Set it only
+   * for a rule that is narrower than the built-in it overrides.
+   */
+  override?: boolean
 
   /** HARDENING (additive): plain-string explanation, used when `explain` is absent. */
   explanation?: string

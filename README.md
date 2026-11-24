@@ -192,7 +192,13 @@ const nesher = new Nesher({
   is `true`.
 - **`intercept()` only proceeds on a literal `true`** from `onCaution` / `onCritical`.
 - **Custom patterns** passed to `new Nesher()` without a `priority` run right after
-  the two hard blocks (priority 1.5) instead of behind every built-in.
+  the two hard blocks (priority 1.5) when they are `CRITICAL` or `BLOCKED`; a
+  `SAFE` / `CAUTION` custom pattern without a priority runs after the built-ins
+  (priority 100, as in 0.1.0). A matching custom pattern can raise a verdict but
+  never lowers the verdict of a built-in pattern that also matches, unless it sets
+  `override: true` (dangerous; use it only for a rule narrower than the built-in
+  it overrides, and give it an explicit low `priority`). The payload is scanned
+  whichever pattern matched, and a destructive payload wins even over `override`.
 - **Reproducible verdicts:** `classify(action, { deterministic: true })` (or
   `new Nesher({ deterministic: true })`) sets `durationMs: 0` and `timestamp: ''`.
 - **What was classified is what is logged.** Each field of the action is read exactly

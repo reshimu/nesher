@@ -294,8 +294,12 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
 
   // ── 3. Pattern matching ───────────────────────────────────────────────────
   let matchedPattern: IrreversibilityPattern | null = null
+  // HARDENING(R-F3): the first built-in pattern that matches after a custom one.
+  // A custom pattern may only lower a built-in verdict when it says override: true.
+  let builtinFloor: IrreversibilityPattern | null = null
 
   for (const pattern of patterns) {
+    if (matchedPattern !== null && !BUILTIN.has(pattern)) continue
     let hit: boolean
     try {
       hit = pattern.match(snapInput) === true
@@ -311,9 +315,24 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
       )
     }
     if (hit) {
-      matchedPattern = pattern
-      break
+      if (matchedPattern === null) {
+        matchedPattern = pattern
+        if (BUILTIN.has(pattern) || (isObj(pattern) && pattern.override === true)) break
+      } else {
+        builtinFloor = pattern
+        break
+      }
     }
+  }
+  if (
+    matchedPattern !== null &&
+    builtinFloor !== null &&
+    LEVEL_ORDER[isLevel(builtinFloor.level) ? builtinFloor.level : 'CRITICAL'] >
+      LEVEL_ORDER[isLevel(matchedPattern.level) ? matchedPattern.level : 'CRITICAL']
+  ) {
+    // The custom rule rated the action lower than a built-in does, without
+    // override: the built-in verdict stands.
+    matchedPattern = builtinFloor
   }
 
   // ── 4. Heuristic fallback ─────────────────────────────────────────────────
@@ -376,10 +395,11 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // every string; other non-read actions get the strict scan of target and
   // code-carrying arguments; plain reads are not scanned (search_code 'rm -rf' is
   // a search) unless the read is itself a statement carrier (query / select / fetch).
-  // An operator's own pattern is the operator's decision and is not second-guessed.
+  // HARDENING(R-F3): this used to be skipped whenever an operator's own pattern
+  // matched, so a custom "log every run_shell as CAUTION" rule switched payload
+  // scanning off for rm -rf /. The scan always runs; the higher level wins.
   let readOnlyPayload = false
-  const builtin = matchedPattern === null || BUILTIN.has(matchedPattern)
-  if (builtin && (patternId !== 'read' || any(x.set, SCANNED_READ_TOKENS))) {
+  if (patternId !== 'read' || any(x.set, SCANNED_READ_TOKENS)) {
     const p = getPayload()
     if (p.truncated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
       level = 'CRITICAL'
