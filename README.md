@@ -1,6 +1,6 @@
 # NESHER — Irreversible Action Classifier
 
-**Zero-dependency. Sub-5ms. Works anywhere JavaScript runs.**
+**Zero-dependency. Sub-millisecond on typical inputs. Works anywhere JavaScript runs.**
 
 ```bash
 npm install @reshimu/nesher
@@ -27,7 +27,7 @@ const result = classify({
 
 // result.level === 'CRITICAL'
 // result.irreversible === true
-// result.explanation === 'Bulk deletion of production records cannot be undone'
+// result.explanation === 'Deletion of 4200 user_records — irreversible without a backup restore.'
 // result.escalate === true
 ```
 
@@ -78,7 +78,7 @@ const result = classify({
 
 if (result.level === 'CRITICAL') {
   console.log(result.explanation)
-  // 'Mass email send to 12000 recipients cannot be recalled'
+  // 'Email send to 12000 recipients cannot be recalled.'
   
   // Halt. Request human confirmation.
   await requestHumanApproval(result)
@@ -116,7 +116,7 @@ if (safe) {
 ### Custom Patterns
 
 ```ts
-import { Nesher, IrreversibilityPattern } from '@reshimu/nesher'
+import { Nesher, defaultPatterns, type IrreversibilityPattern } from '@reshimu/nesher'
 
 const customPattern: IrreversibilityPattern = {
   id: 'stripe-charge',
@@ -143,18 +143,76 @@ const nesher = new Nesher({
     // Treat production-environment actions as one level higher
     elevateInProduction: true,
     // Hard-block these action types regardless of context
-    blocklist: ['drop_database', 'delete_all', 'purge']
+    blocklist: ['drop_database', 'delete_all', 'purge'],
+
+    // --- added by the hardening release (all optional) ---
+    // Honour caller-asserted context.dryRun / context.reversible. Default false:
+    // the caller is the agent being classified.
+    trustCallerContext: false,
+    // Level for an action no pattern recognises. Default 'CAUTION' (was 'SAFE').
+    unknownActionLevel: 'CAUTION',
+    // Level for a delete that reports no count at all. Default 'CAUTION'.
+    deleteWithoutCountLevel: 'CAUTION',
+    // Pin the environment from operator config instead of trusting
+    // the agent's self-reported context.environment.
+    environment: 'production'
   }
 })
 ```
+
+### Hardening notes
+
+- **Matching is token-based.** `dropTable`, `drop-table`, `DROP  TABLE` and
+  `drop_table` are the same action; `confirm_order` no longer matches `rm` and
+  `close_account` no longer matches the read verb `count`. Names are NFKD-normalised,
+  combining marks and zero-width characters are stripped, common Cyrillic/Greek
+  look-alikes are folded, and a name that mixes scripts or contained invisible
+  characters is CRITICAL.
+- **Payloads are inspected.** For generic executors (`execute_sql`, `run_shell`,
+  `bash`, `http_request`, ...) every string in `target`, extra arguments and
+  `context` is scanned for destructive SQL, shell, CLI and HTTP operations. An
+  executor whose name is not a read is never below CAUTION (and, like any CAUTION
+  action, CRITICAL in production unless its payload is recognised as read-only);
+  a destructive payload makes it CRITICAL (`matchedPattern: 'payload-sql-destructive'`
+  etc.). Read-named statement tools (`query`, `select`, `fetch`) stay SAFE for a
+  read-only payload and are raised by a writing one. Other non-read actions have
+  their `target` and extra top-level arguments scanned for unambiguous SQL/shell
+  destruction, so free text such as a ticket title reading "DROP TABLE" is
+  reported as CRITICAL; put free text under a non-code `context` key (`title`, `body`,
+  not `command` / `sql` / `query` / `script` / `input` / `payload` / `params`) to avoid that.
+- **`classify()` never throws.** Input it cannot inspect is CRITICAL with
+  `matchedPattern: 'invalid-input'`, a pattern that throws gives `'pattern-error'`,
+  and a payload too large or deeply nested to scan gives `'payload-uninspectable'`.
+- **Caller-asserted hints are not trusted by default.** `context.dryRun` and
+  `context.reversible` no longer lower a verdict unless `thresholds.trustCallerContext`
+  is `true`.
+- **`intercept()` only proceeds on a literal `true`** from `onCaution` / `onCritical`.
+- **Custom patterns** passed to `new Nesher()` without a `priority` run right after
+  the two hard blocks (priority 1.5) instead of behind every built-in.
+- **Reproducible verdicts:** `classify(action, { deterministic: true })` (or
+  `new Nesher({ deterministic: true })`) sets `durationMs: 0` and `timestamp: ''`.
+- **Known limits:** this is a lexical classifier. It cannot see through
+  variables, encodings or stored procedures (`a=rm; $a -rf /`, `SELECT wipe()`),
+  cannot verify a self-reported `count`, and judges a tool by its name when the
+  name is all it is given.
 
 ---
 
 ## API
 
-### `classify(action: ActionInput): ClassificationResult`
+### `classify(action: ActionInput, options?: ClassifyOptions): ClassificationResult`
 
-Synchronous, zero-allocation classification. Always returns within 5ms.
+Synchronous classification. Never throws; typical inputs classify in well under 1ms
+(a 200KB payload takes milliseconds to tens of milliseconds).
+
+```ts
+interface ClassifyOptions {
+  patterns?: IrreversibilityPattern[]   // default: defaultPatterns, in the order given
+  thresholds?: ThresholdConfig
+  deterministic?: boolean               // durationMs: 0, timestamp: `timestamp` or ''
+  timestamp?: string
+}
+```
 
 **ActionInput**
 
@@ -164,8 +222,10 @@ interface ActionInput {
   target?: string          // Object of the action
   context?: {
     environment?: string   // 'production' | 'staging' | 'development'
-    count?: number         // Affected record count
-    reversible?: boolean   // Caller-asserted reversibility hint
+    count?: number         // Affected record count (also read: recipient_count,
+                           // recipients[], to/cc/bcc, *_count, ids, rows, ...)
+    reversible?: boolean   // Caller-asserted; ignored unless trustCallerContext
+    dryRun?: boolean       // Caller-asserted; ignored unless trustCallerContext
     [key: string]: unknown
   }
 }
@@ -181,6 +241,9 @@ interface ClassificationResult {
   confidence: number          // 0–1
   explanation: string
   matchedPattern: string | null
+  toolRiskCategory: string        // e.g. 'SCHEMA_CHANGE', 'DATA_DESTRUCTION', 'FINANCIAL'
+  rollbackPath: string | null     // null = no known way back
+  estimatedBlastRadius: number | null  // largest caller-reported count, if any
   durationMs: number
   timestamp: string           // ISO 8601
 }
@@ -195,7 +258,9 @@ Class-based interface for stateful use with callbacks and custom configuration.
 ```ts
 interface NesherConfig {
   patterns?: IrreversibilityPattern[]    // Extend or replace default patterns
+  replaceDefaults?: boolean              // Use only `patterns`
   thresholds?: ThresholdConfig
+  deterministic?: boolean                // Reproducible results (see classify)
   onSafe?: (result: ClassificationResult) => void | Promise<void>
   onCaution?: (result: ClassificationResult) => boolean | Promise<boolean>
   onCritical?: (result: ClassificationResult) => boolean | Promise<boolean>
@@ -206,7 +271,7 @@ interface NesherConfig {
 
 ### `Nesher.intercept(action: ActionInput): Promise<boolean>`
 
-Classifies the action and runs the appropriate callback. Returns `true` if execution should proceed, `false` if blocked.
+Classifies the action and runs the appropriate callback. Returns `true` if execution should proceed, `false` if blocked. `onCaution` / `onCritical` approve only by returning (or resolving to) the literal `true`; `onSafe` is fire-and-forget and its errors are swallowed; an `auditLog` or `onBlocked` that throws makes `intercept()` reject.
 
 ### `defaultPatterns: IrreversibilityPattern[]`
 
@@ -227,6 +292,11 @@ NESHER ships with patterns covering the most common irreversibility vectors in a
 - Bulk/unconditional deletion
 - Table drops, database purges
 - File system removal
+- Erase / overwrite / force-push / hard reset
+- Schema changes (ALTER, migrations)
+
+**Code Execution**
+- Generic SQL / shell / HTTP executors, classified by their payload
 
 **Communications**
 - Email sends (especially bulk)
@@ -237,6 +307,7 @@ NESHER ships with patterns covering the most common irreversibility vectors in a
 - Payment charges and transfers
 - Subscription modifications
 - Refund processing
+- Signatures and external commitments (submit, approve, book)
 
 **Infrastructure**
 - Production deployments
@@ -247,6 +318,7 @@ NESHER ships with patterns covering the most common irreversibility vectors in a
 - Permission elevation
 - Account termination
 - API key revocation
+- Disabling MFA, audit logging, backups and other safety controls
 
 ---
 
@@ -281,12 +353,13 @@ NESHER is published as a standalone library because irreversibility classificati
 
 | Operation | p50 | p99 |
 |-----------|-----|-----|
-| `classify()` — simple action | 0.08ms | 0.3ms |
-| `classify()` — complex context | 0.4ms | 1.2ms |
-| `Nesher.intercept()` — no async callback | 0.1ms | 0.5ms |
-| Cold start (Node.js) | 1.8ms | 3.4ms |
+| `classify()` — simple action | 0.010ms | 0.051ms |
+| `classify()` — executor with SQL payload and context | 0.025ms | 0.093ms |
+| `Nesher.intercept()` — no async callback | 0.010ms | 0.041ms |
 
-Benchmarks run on Node.js 20, Apple M3. Zero external dependencies means no variability from network or I/O.
+Measured for 0.2.0 on Node.js 24, Windows 11 (20,000 calls after warm-up). A 200KB payload
+takes milliseconds to tens of milliseconds; scanning is linear in input size. Zero external
+dependencies means no variability from network or I/O.
 
 ---
 
