@@ -78,7 +78,7 @@ export class Nesher {
   async intercept(action: ActionInput): Promise<boolean> {
     const result = classify(action, {
       patterns: this.patterns,
-      thresholds: this.config.thresholds,
+      ...(this.config.thresholds && { thresholds: this.config.thresholds }),
     })
 
     // Always run audit log first
@@ -122,7 +122,7 @@ export class Nesher {
   classify(action: ActionInput): ClassificationResult {
     return classify(action, {
       patterns: this.patterns,
-      thresholds: this.config.thresholds,
+      ...(this.config.thresholds && { thresholds: this.config.thresholds }),
     })
   }
 
