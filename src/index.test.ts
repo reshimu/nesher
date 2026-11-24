@@ -106,14 +106,21 @@ describe('classify()', () => {
     expect(production.level).toBe('CRITICAL')
   })
 
-  it('downgrades CRITICAL to CAUTION in dry-run mode', () => {
-    const result = classify({
+  it('downgrades CRITICAL to CAUTION in dry-run mode only when caller context is trusted', () => {
+    const action = {
       action: 'deploy',
       target: 'production-cluster',
       context: { environment: 'production', dryRun: true }
-    })
-    expect(result.level).toBe('CAUTION')
-    expect(result.explanation).toContain('DRY RUN')
+    }
+    // 0.2.0 (F07): dryRun is asserted by the agent being judged, so by default
+    // it is noted but not honoured.
+    const untrusted = classify(action)
+    expect(untrusted.level).toBe('CRITICAL')
+    expect(untrusted.explanation).toContain('not honoured')
+    // 0.1.0 behaviour, opted into by the operator.
+    const trusted = classify(action, { thresholds: { trustCallerContext: true } })
+    expect(trusted.level).toBe('CAUTION')
+    expect(trusted.explanation).toContain('DRY RUN')
   })
 
   it('elevates bulk operations above threshold', () => {
@@ -167,12 +174,15 @@ describe('classify()', () => {
     expect(result.matchedPattern).toBeNull()
   })
 
-  it('handles heuristic fallback for unknown safe action', () => {
-    // 'export_report' contains no known read/write pattern keywords
+  it('handles heuristic fallback for unknown non-write action', () => {
+    // 'export_report' contains no known read/write pattern keywords.
+    // 0.2.0 (F03): unrecognised actions floor at unknownActionLevel (default CAUTION).
     const result = classify({ action: 'export_report' })
-    expect(result.level).toBe('SAFE')
+    expect(result.level).toBe('CAUTION')
     expect(result.matchedPattern).toBeNull()
     expect(result.confidence).toBeLessThan(0.9)
+    // 0.1.0 behaviour, opted into by the operator.
+    expect(classify({ action: 'export_report' }, { thresholds: { unknownActionLevel: 'SAFE' } }).level).toBe('SAFE')
   })
 })
 
