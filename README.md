@@ -448,6 +448,39 @@ Measured for 0.2.0 on Node.js 24, Windows 11 (20,000 calls after warm-up). A 200
 takes milliseconds to tens of milliseconds; scanning is linear in input size. Zero external
 dependencies means no variability from network or I/O.
 
+Review round 2, same machine, both builds measured back to back under the same load:
+simple action p50 0.022 ms (0.2.0: 0.018), executor with SQL and context 0.037 ms (0.027),
+`Bash npm test` 0.033 ms (0.025), a `create_issue` with a 2 KB body 0.030 ms (0.095), a 20 KB
+script 4.4 ms (2.6), first call in a fresh process ~8 ms on that run for both. A 1 MB payload
+checked against 50 blocklist entries takes ~160 ms; an action with 1M keys costs one V8 key
+enumeration (~250–350 ms on its own) plus a few milliseconds, and is CRITICAL
+`payload-uninspectable`.
+
+---
+
+## Behaviour changes in review round 2
+
+All API changes are additive (`result.classified`, `auditLog`'s second argument, `IrreversibilityPattern.override`, `thresholds.productionElevation`, `thresholds.proseKeys`). Verdicts that change:
+
+- **Production:** `productionElevation` defaults to `'named'`. A heuristic write (`update_record`, `create_issue`)
+  or a generic executor with an unrecognised payload (`npm test`) is CAUTION in production
+  (was CRITICAL). Set `productionElevation: 'all'` for the 0.2.0 behaviour.
+- **Prose:** for tools that are not executors, `title` / `body` / `description` / `text` / `message` / `comment` / `summary` / `content` / `subject` / `note` / `notes`
+  arguments are no longer scanned as code (`proseKeys: false` restores it).
+- **Custom patterns:** a `SAFE` / `CAUTION` custom pattern without a `priority` now runs after the
+  built-ins (100, as in 0.1.0, was 1.5); a custom pattern cannot lower a built-in verdict
+  without `override: true`; the payload is always scanned.
+- **Blocklist:** entries match whole tokens (`rm` no longer blocks `confirm_order` or `npm run format`).
+- **Payload:** `DELETE`/`UPDATE ... WHERE <specific condition>` is CAUTION (was CRITICAL through a
+  shell rule); quoted values inside SQL and prose handed to executors are not commands;
+  many destructive forms that were CAUTION are now CRITICAL (see Hardening notes).
+- **Names:** `reset_*` of data, `void_*`, `teardown`, `decommission`, `deprovision`, empty-trash, `delete_repository`, `destroy_stack`, protected-branch
+  deletes, sensitive-path writes and world exposure are CRITICAL; `trash`, `archive`, `deactivate`, `pause`, `kick`, `finalize`
+  are named CAUTION (elevated in production). Names in other scripts and emoji are no
+  longer CRITICAL by themselves.
+- **Size:** large data payloads of non-executors are no longer CRITICAL by size alone; more
+  than 5,000 top-level or `context` keys is CRITICAL.
+
 ---
 
 ## TypeScript
