@@ -356,6 +356,7 @@ NESHER is published as a standalone library because irreversibility classificati
 | `classify()` — simple action | 0.010ms | 0.051ms |
 | `classify()` — executor with SQL payload and context | 0.025ms | 0.093ms |
 | `Nesher.intercept()` — no async callback | 0.010ms | 0.041ms |
+| First `classify()` in a fresh process | ~3.5–4ms | — |
 
 Measured for 0.2.0 on Node.js 24, Windows 11 (20,000 calls after warm-up). A 200KB payload
 takes milliseconds to tens of milliseconds; scanning is linear in input size. Zero external

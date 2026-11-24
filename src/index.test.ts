@@ -5,6 +5,9 @@ import { classify, Nesher, defaultPatterns } from '../src/index.js'
 
 describe('classify()', () => {
   it('returns SAFE for read operations', () => {
+    // 0.2.0: the first call in a process compiles the Unicode-aware matchers
+    // (~4ms in plain Node, more under the test transform); warm up before timing.
+    classify({ action: 'read' })
     const result = classify({ action: 'query', target: 'users' })
     expect(result.level).toBe('SAFE')
     expect(result.irreversible).toBe(false)
