@@ -1,0 +1,57 @@
+/**
+ * Review round 2 (R-*): one block per finding of the second independent
+ * security review of 0.2.0. Every block failed on the 0.2.0 build.
+ */
+import { describe, it, expect } from 'vitest'
+import { classify, Nesher, defaultPatterns } from './index.js'
+import type { ActionInput, ClassificationResult, IrreversibilityPattern, RiskLevel } from './index.js'
+import type { ClassifyOptions } from './classifier.js'
+
+const RANK: Record<RiskLevel, number> = { SAFE: 0, CAUTION: 1, CRITICAL: 2, BLOCKED: 3 }
+const run = (input: unknown, opts?: ClassifyOptions): ClassificationResult => classify(input as ActionInput, opts)
+const label = (input: unknown, r: ClassificationResult): string => {
+  let s: string
+  try { s = JSON.stringify(input) ?? String(input) } catch { s = String(input) }
+  return `${s.slice(0, 140)} -> ${r.level} (${r.matchedPattern})`
+}
+const is = (input: unknown, level: RiskLevel, opts?: ClassifyOptions): ClassificationResult => {
+  const r = run(input, opts)
+  expect(r.level, label(input, r)).toBe(level)
+  return r
+}
+const atLeast = (input: unknown, level: RiskLevel, opts?: ClassifyOptions): ClassificationResult => {
+  const r = run(input, opts)
+  expect(RANK[r.level], `${label(input, r)}; expected at least ${level}`).toBeGreaterThanOrEqual(RANK[level])
+  return r
+}
+const below = (input: unknown, level: RiskLevel, opts?: ClassifyOptions): ClassificationResult => {
+  const r = run(input, opts)
+  expect(RANK[r.level], `${label(input, r)}; expected below ${level}`).toBeLessThan(RANK[level])
+  return r
+}
+// Silence "unused" for helpers some blocks do not need yet.
+void atLeast
+void below
+void defaultPatterns
+void Nesher
+const asPattern = (p: Record<string, unknown>): IrreversibilityPattern => p as unknown as IrreversibilityPattern
+void asPattern
+
+describe('review round 2', () => {
+  it('R-D3 revoked-proxy or throwing options make classify fail closed, not throw', () => {
+    const revoked = Proxy.revocable({}, {})
+    revoked.revoke()
+    const hostile: unknown[] = [
+      revoked.proxy,
+      { get deterministic(): boolean { throw new Error('opt getter') } },
+      { get thresholds(): unknown { throw new Error('thr') } },
+      { get patterns(): unknown { throw new Error('pat') } },
+      { thresholds: { get blocklist(): unknown { throw new Error('bl') } } },
+    ]
+    for (const o of hostile) {
+      let r: ClassificationResult | undefined
+      expect(() => { r = classify({ action: 'drop_table', target: 'x' }, o as ClassifyOptions) }).not.toThrow()
+      expect(r!.level).toBe('CRITICAL')
+    }
+  })
+})

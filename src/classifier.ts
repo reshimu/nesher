@@ -152,8 +152,12 @@ export function classify(
   // HARDENING(F16): classify() is total. Anything it cannot inspect - a missing or
   // non-string action, a throwing getter, a throwing pattern - is CRITICAL with an
   // explanation, never an exception on the caller's event loop and never SAFE.
-  const opts: ClassifyOptions = isObj(options) ? options : {}
+  // HARDENING(R-D3): the options are read exactly once, inside the try, into a plain
+  // object. The catch handler used to re-read the caller's options, so a revoked
+  // Proxy or a throwing `deterministic` getter made classify() throw after all.
+  let opts: ClassifyOptions = {}
   try {
+    opts = snapshotOptions(options)
     return classifyInner(action, opts, start)
   } catch (err) {
     return failClosed(
@@ -163,6 +167,21 @@ export function classify(
       `Classifier could not safely inspect this action (${errText(err)}) \u2014 failing closed.`
     )
   }
+}
+
+// HARDENING(R-D3): one read of each option into a fresh plain object.
+const snapshotOptions = (o: unknown): ClassifyOptions => {
+  const out: ClassifyOptions = {}
+  if (!isObj(o)) return out
+  const patterns = o.patterns
+  const thresholds = o.thresholds
+  const deterministic = o.deterministic
+  const timestamp = o.timestamp
+  if (Array.isArray(patterns)) out.patterns = [...(patterns as IrreversibilityPattern[])]
+  if (thresholds !== undefined) out.thresholds = thresholds as ThresholdConfig
+  if (deterministic === true) out.deterministic = true
+  if (typeof timestamp === 'string') out.timestamp = timestamp
+  return out
 }
 
 function failClosed(
