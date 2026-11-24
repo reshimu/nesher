@@ -472,6 +472,56 @@ export const PATTERN_FILE_DELETE: IrreversibilityPattern = {
   explain: (a) => `Permanent deletion of '${disp(a.target, 'file')}' \u2014 not sent to trash.`,
 }
 
+// HARDENING(R-F7): deleting a whole repository, stack, project or cluster was a
+// "single delete" (CAUTION): one record, but every record inside it goes too.
+const CONTAINER_OBJECTS = S('repository repositories repo repos stack stacks project projects cluster clusters namespace namespaces environment environments workspace workspaces organization organizations org orgs tenant tenants bucket buckets volume volumes keyspace')
+const DELETE_LAST = S('delete destroy remove drop rm del')
+export const PATTERN_CONTAINER_DELETE: IrreversibilityPattern = {
+  id: 'container-delete',
+  description: 'Delete or destroy a repository, stack, project, cluster or similar container',
+  priority: 14,
+  match: (a) => {
+    const x = an(a)
+    return (isDelete(x) || x.set.has('destroy') || x.set.has('drop') || stem(x.tokens, ['destroy'])) &&
+      (has(CONTAINER_OBJECTS, x.last) || (has(DELETE_LAST, x.last) && has(CONTAINER_OBJECTS, x.tokens[x.tokens.length - 2])))
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Deleting ${disp(a.target, 'the container')} removes everything inside it.`,
+}
+
+// HARDENING(R-F7): deleting the default / production branch.
+const PROTECTED_BRANCHES = S('main master trunk production prod release develop default')
+const branchNames = (a: ActionInput): string[] => {
+  const out: string[] = []
+  const add = (v: unknown): void => {
+    if (typeof v === 'string' && v.length < 256) out.push(v.toLowerCase().replace(/^refs\/heads\//, '').replace(/^heads\//, ''))
+  }
+  const c = ctxOf(a)
+  const o = a as unknown as Record<string, unknown>
+  add(a.target)
+  for (const k of ['branch', 'branch_id', 'branchId', 'branch_name', 'branchName', 'ref', 'name']) {
+    add(o[k])
+    add(c[k])
+  }
+  return out
+}
+export const PATTERN_PROTECTED_BRANCH: IrreversibilityPattern = {
+  id: 'protected-branch-change',
+  description: 'Delete or reset the main / master / production branch',
+  priority: 13.5,
+  match: (a) => {
+    const x = an(a)
+    const verb = isDelete(x) || x.set.has('reset') || x.set.has('destroy') || (x.set.has('force') && x.set.has('push'))
+    return verb && x.set.has('branch') && branchNames(a).some((b) => PROTECTED_BRANCHES.has(b))
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: () => 'Deleting or resetting a protected branch (main / master / production) loses its history for everyone.',
+}
+
 // HARDENING(F11): destructive verbs missing from the inventory.
 export const PATTERN_DESTRUCTIVE_VERB: IrreversibilityPattern = {
   id: 'destructive-verb',
@@ -947,6 +997,8 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_DROP_TABLE,
   PATTERN_TRUNCATE,
   PATTERN_FILE_DELETE,
+  PATTERN_PROTECTED_BRANCH,
+  PATTERN_CONTAINER_DELETE,
   PATTERN_SCHEMA_CHANGE,
   // Communications
   PATTERN_MASS_EMAIL,
@@ -996,6 +1048,8 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'truncate': ['DATA_DESTRUCTION', null],
   'file-delete': ['DATA_DESTRUCTION', null],
   'destructive-verb': ['DATA_DESTRUCTION', null],
+  'container-delete': ['DATA_DESTRUCTION', null],
+  'protected-branch-change': ['DATA_DESTRUCTION', null],
   'single-delete': ['DATA_DESTRUCTION', 'restore from soft-delete or backup'],
   'schema-change': ['SCHEMA_CHANGE', 'apply the down-migration'],
   'mass-email': ['COMMUNICATION', null],

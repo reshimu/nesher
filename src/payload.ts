@@ -24,6 +24,8 @@ export type ActionSnapshot = Record<string, unknown> & { action: string }
 
 export interface PayloadScan {
   hit: PayloadHit | null
+  /** HARDENING(R-F7): worst finding among strings under code-carrying keys. */
+  keyedHit: PayloadHit | null
   truncated: boolean
   empty: boolean
   readonly: boolean
@@ -672,10 +674,13 @@ const snapCli = (snap: ActionSnapshot): string | null => {
  * values under code-carrying or method keys) with the full rule set; for any
  * other tool only code-carrying strings are scanned, with the strict subset.
  */
-export const scanPayload = (snap: ActionSnapshot, executor: boolean): PayloadScan => {
+export const scanPayload = (snap: ActionSnapshot, executor: boolean, onlyKeyed = false): PayloadScan => {
   const p = collectPayload(snap)
-  const texts = executor ? p.all : p.code
+  // HARDENING(R-F7): a plain read only has its code-carrying arguments scanned.
+  const texts = onlyKeyed ? p.keyed : executor ? p.all : p.code
   let hit: PayloadHit | null = null
+  let keyedHit: PayloadHit | null = null
+  const keyedSet = new Set(p.keyed)
   let codeStrings = 0
   let readonlyStrings = 0
   const codeSet = new Set(p.code)
@@ -689,6 +694,7 @@ export const scanPayload = (snap: ActionSnapshot, executor: boolean): PayloadSca
     const loose = executor && cmdSet.has(t)
     const r = scanText(t, loose)
     hit = worse(hit, r.hit)
+    if (keyedSet.has(t)) keyedHit = worse(keyedHit, r.hit)
     if (cli && codeSet.has(t)) hit = worse(hit, scanText(`${cli} ${t}`, loose).hit)
     if (codeSet.has(t)) {
       codeStrings++
@@ -697,6 +703,7 @@ export const scanPayload = (snap: ActionSnapshot, executor: boolean): PayloadSca
   }
   return {
     hit,
+    keyedHit,
     truncated: p.truncated,
     empty: p.code.length === 0,
     // Every code-carrying string must be positively recognised as read-only.

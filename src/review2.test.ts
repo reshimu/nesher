@@ -240,6 +240,22 @@ describe('review round 2', () => {
     below({ action: 'start_process', command: 'notepad.exe notes.txt' }, 'CRITICAL')
   })
 
+  it('R-F7 code-carrying arguments are scanned whatever the tool is called', () => {
+    for (const action of ['get_shell', 'list_files', 'preview_command', 'check']) atLeast({ action, command: 'rm -rf /' }, 'CRITICAL')
+    atLeast({ action: 'validate', sql: 'DROP TABLE users' }, 'CRITICAL')
+    atLeast({ action: 'read_file', context: { cmd: 'rm -rf /' } }, 'CRITICAL')
+    // a read's other arguments are data
+    is({ action: 'search_code', q: 'rm -rf language:shell' }, 'SAFE')
+    is({ action: 'web_search', query: 'postgres drop column if exists syntax' }, 'SAFE')
+    is({ action: 'read_file', path: '/repo/scripts/clean.sh' }, 'SAFE')
+    // whole containers and protected branches
+    for (const action of ['delete_repository', 'destroy_stack', 'vercel_delete_project', 'gh_repo_delete']) atLeast({ action, target: 'x' }, 'CRITICAL')
+    atLeast({ action: 'delete_branch', owner: 'acme', repo: 'api', branch: 'main' }, 'CRITICAL')
+    atLeast({ action: 'delete_branch', context: { branch_id: 'master' } }, 'CRITICAL')
+    is({ action: 'delete_branch', branch: 'feat/old' }, 'CAUTION')
+    is({ action: 'remove_project_member', target: 'u1' }, 'CAUTION')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

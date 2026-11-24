@@ -398,9 +398,15 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // HARDENING(R-F3): this used to be skipped whenever an operator's own pattern
   // matched, so a custom "log every run_shell as CAUTION" rule switched payload
   // scanning off for rm -rf /. The scan always runs; the higher level wins.
+  // HARDENING(R-F7): a read-named tool (get_shell, list_files, preview_command,
+  // check, validate) used to skip the scan entirely, so { command: 'rm -rf /' }
+  // was SAFE. Its code-carrying arguments (command, cmd, sql, query, script, code,
+  // shell, exec, ...) are scanned whatever the name; its other arguments are data.
   let readOnlyPayload = false
-  if (patternId !== 'read' || any(x.set, SCANNED_READ_TOKENS)) {
-    const p = getPayload()
+  const plainRead = patternId === 'read' && !any(x.set, SCANNED_READ_TOKENS)
+  {
+    const scanned = plainRead ? (payload ?? scanPayload(snap, x.executor, true)) : getPayload()
+    const p = plainRead ? { ...scanned, hit: scanned.keyedHit, truncated: false, readonly: false } : scanned
     if (p.truncated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
       level = 'CRITICAL'
       escalate = true
