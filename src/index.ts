@@ -18,13 +18,16 @@ export type {
 } from './types.js'
 
 import { classify } from './classifier.js'
-import { defaultPatterns } from './patterns.js'
+import { BUILTIN, defaultPatterns, isObj } from './patterns.js'
 import type {
   ActionInput,
   ClassificationResult,
   IrreversibilityPattern,
   NesherConfig,
 } from './types.js'
+
+const isThenable = (v: unknown): v is PromiseLike<unknown> =>
+  !!v && typeof (v as { then?: unknown }).then === 'function'
 
 // ─── Nesher Class ─────────────────────────────────────────────────────────────
 
@@ -56,18 +59,27 @@ export class Nesher {
   private readonly config: NesherConfig
 
   constructor(config: NesherConfig = {}) {
-    this.config = config
+    this.config = isObj(config) ? config : {}
 
-    if (config.replaceDefaults && config.patterns) {
-      this.patterns = [...config.patterns].sort(
-        (a, b) => (a.priority ?? 100) - (b.priority ?? 100)
-      )
-    } else {
-      const custom = config.patterns ?? []
-      this.patterns = [...custom, ...defaultPatterns].sort(
-        (a, b) => (a.priority ?? 100) - (b.priority ?? 100)
-      )
-    }
+    // HARDENING(F14): the docs say custom patterns are "prepended to defaults",
+    // but one without an explicit priority got 100 and sorted behind every
+    // built-in, including the catch-all read pattern at 90. Custom patterns now
+    // default to 1.5: after the two hard blocks (0, 1), ahead of everything else.
+    // Built-ins passed back in (the README's `[custom, ...defaultPatterns]`) are
+    // recognised and not duplicated.
+    const given = Array.isArray(this.config.patterns) ? this.config.patterns : []
+    const custom = given.filter((p) => !BUILTIN.has(p))
+    const prio = (p: IrreversibilityPattern): number =>
+      isObj(p) && typeof p.priority === 'number' && !Number.isNaN(p.priority)
+        ? p.priority
+        : BUILTIN.has(p)
+          ? 100
+          : 1.5
+    const base =
+      this.config.replaceDefaults && Array.isArray(this.config.patterns)
+        ? [...given]
+        : [...custom, ...defaultPatterns]
+    this.patterns = base.sort((a, b) => prio(a) - prio(b))
   }
 
   /**
@@ -76,10 +88,7 @@ export class Nesher {
    * @returns true if execution should proceed, false if blocked.
    */
   async intercept(action: ActionInput): Promise<boolean> {
-    const result = classify(action, {
-      patterns: this.patterns,
-      ...(this.config.thresholds && { thresholds: this.config.thresholds }),
-    })
+    const result = this.classify(action)
 
     // Always run audit log first
     if (this.config.auditLog) {
@@ -88,20 +97,29 @@ export class Nesher {
 
     switch (result.level) {
       case 'SAFE': {
-        this.config.onSafe?.(result)
+        // HARDENING(F22): onSafe is fire-and-forget; a rejected promise from it
+        // was an unhandled rejection, which terminates a default Node process.
+        try {
+          const pending: unknown = this.config.onSafe?.(result)
+          if (isThenable(pending)) pending.then(undefined, () => {})
+        } catch {
+          // fire-and-forget: a throwing onSafe does not change the verdict
+        }
         return true
       }
 
       case 'CAUTION': {
         if (this.config.onCaution) {
-          return await this.config.onCaution(result)
+          // HARDENING(F23): only a literal `true` approves. 'no', {approved:false}
+          // and other truthy values used to be returned as-is and read as "proceed".
+          return (await this.config.onCaution(result)) === true
         }
         return true // default: allow CAUTION
       }
 
       case 'CRITICAL': {
         if (this.config.onCritical) {
-          return await this.config.onCritical(result)
+          return (await this.config.onCritical(result)) === true
         }
         return false // default: block CRITICAL
       }
@@ -112,6 +130,9 @@ export class Nesher {
         }
         return false // always block BLOCKED
       }
+
+      default:
+        return false
     }
   }
 
@@ -123,6 +144,7 @@ export class Nesher {
     return classify(action, {
       patterns: this.patterns,
       ...(this.config.thresholds && { thresholds: this.config.thresholds }),
+      ...(this.config.deterministic === true && { deterministic: true }),
     })
   }
 
