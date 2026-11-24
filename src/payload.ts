@@ -33,7 +33,8 @@ export interface PayloadScan {
 }
 
 const CODE_KEYS = S('command cmd commands sql query statement statements script code shell exec args argv arguments input payload params parameters cmdline commandline')
-const METHOD_KEYS = S('method http_method httpmethod verb')
+// HARDENING(R-F1): X-HTTP-Method-Override / X-Method-Override headers set the verb too.
+const METHOD_KEYS = S('method http_method httpmethod verb x-http-method-override x-method-override x-http-method')
 const MAX_PAYLOAD_CHARS = 1 << 20
 const MAX_PAYLOAD_NODES = 5e3
 
@@ -360,6 +361,23 @@ const scanSqlStatement = (st: string, loose: boolean): PayloadHit | null => {
   }
   if (DROP_OBJECTS.test(st)) return [2, 'payload-sql-destructive', 'DROP statement in payload']
   if (/\btruncate\s+table\b/.test(st) || /^truncate\s+\S/.test(st)) return [2, 'payload-sql-destructive', 'TRUNCATE in payload']
+  // HARDENING(R-F1): COPY ... TO/FROM PROGRAM runs an arbitrary OS command.
+  if (/^copy\b/.test(st) && /\b(to|from)\s+program\b/.test(st)) return [2, 'payload-shell-destructive', 'COPY ... PROGRAM (OS command) in payload']
+  // HARDENING(R-F1): MERGE ... WHEN MATCHED THEN DELETE.
+  if (/^merge\b/.test(st) && /\bthen\s+delete\b/.test(st)) return [2, 'payload-sql-destructive', 'MERGE ... THEN DELETE in payload']
+  // HARDENING(R-F1): Cypher. DETACH DELETE / MATCH ... DELETE without a filter
+  // removes every matched node.
+  if (/^(optional\s+)?match\b/.test(st) && /\bdelete\b/.test(st)) {
+    const w = st.search(/\bwhere\b/)
+    const filtered = (w >= 0 && !isTautology(st.slice(w + 5).replace(/\b(detach\s+)?delete\b.*$/, ''))) || /\{\s*[a-z_]/.test(st)
+    if (/\bdetach\s+delete\b/.test(st) && !filtered) return [2, 'payload-sql-destructive', 'Cypher DETACH DELETE in payload']
+    return filtered ? [1, 'payload-sql-write', 'Cypher DELETE with a filter in payload'] : [2, 'payload-sql-destructive', 'Cypher MATCH ... DELETE without a filter in payload']
+  }
+  if (/^detach\s+delete\b/.test(st)) return [2, 'payload-sql-destructive', 'Cypher DETACH DELETE in payload']
+  // HARDENING(R-F1): a GraphQL mutation whose field deletes.
+  if (/^mutation\b/.test(st) && /[{,]\s*([a-z_][a-z0-9_]{0,63}\s*:\s*)?(delete|remove|destroy|purge|drop|wipe)[a-z0-9_]{0,64}\s*[({]/.test(st)) {
+    return [2, 'payload-sql-destructive', 'GraphQL delete mutation in payload']
+  }
   const del = /\bdelete\s+(top\s*\(?\s*\d+\s*\)?\s+)?from\s+\S/.exec(st)
   if (del) {
     const where = whereOf(st, del.index + del[0].length)
@@ -392,6 +410,10 @@ const scanSqlStatement = (st: string, loose: boolean): PayloadHit | null => {
     if (/\.drop\s*\(/.test(st) || /\.remove\s*\(\s*(\{\s*\})?\s*\)/.test(st)) return [2, 'payload-sql-destructive', 'collection drop / unfiltered remove in payload']
     return [1, 'payload-sql-write', 'remove() call in payload']
   }
+  // HARDENING(R-F1): findOneAndDelete / deleteOne with an empty filter deletes an
+  // arbitrary document.
+  if (/\.(findoneanddelete|deleteone|delete_one|findoneandremove)\s*\(\s*(\{\s*\})?\s*[,)]/.test(st)) return [2, 'payload-sql-destructive', 'unfiltered single-document delete in payload']
+  if (/\.(findoneanddelete|findoneandremove)\s*\(/.test(st)) return [1, 'payload-sql-write', 'findOneAndDelete in payload']
   if (SQL_WRITE_START.test(st)) return [1, 'payload-sql-write', 'write statement in payload']
   if (loose && /\.(deleteone|delete_one|updatemany|update_many|updateone|update_one|insertone|insertmany|replaceone|bulkwrite|findoneanddelete|findoneandupdate|findandmodify)\s*\(/.test(st)) {
     return [1, 'payload-sql-write', 'write call in payload']
@@ -410,7 +432,7 @@ const SHELL_WRAPPERS = S('sudo doas env nohup time nice command exec xargs timeo
 const SHELL_CRIT = S('rm rmdir unlink shred wipefs fdisk sfdisk parted killall pkill kill shutdown reboot halt poweroff userdel deluser rd remove-item clear-content stop-computer restart-computer stop-process format-volume clear-disk')
 // Strong enough to believe even outside an executor (strict mode).
 const SHELL_CRIT_STRICT = S('shred wipefs mkfs')
-const MULTI_CLIS = S('aws gcloud az kubectl oc helm terraform tofu pulumi docker podman npm yarn pnpm pip gh heroku doctl systemctl service redis-cli mongo mongosh vercel wrangler fly flyctl supabase firebase gsutil s3cmd rclone apt apt-get yum dnf brew vault consul nomad eksctl kops')
+const MULTI_CLIS = S('aws gcloud az kubectl oc helm terraform tofu pulumi docker docker-compose podman npm yarn pnpm pip gh heroku doctl systemctl service redis-cli mongo mongosh vercel wrangler fly flyctl supabase firebase gsutil s3cmd rclone apt apt-get yum dnf brew vault consul nomad eksctl kops prisma rails rake')
 const SUB_DESTRUCTIVE = S('delete destroy terminate rm rb rmi prune purge uninstall remove drop kill flushall flushdb unpublish revoke wipe erase drain autoremove')
 const SUB_DESTRUCTIVE_PREFIX = ['delete-', 'terminate-', 'destroy-', 'remove-', 'deregister-', 'purge-']
 const SUB_WRITE = S('apply create update deploy publish push put cp sync mv set patch scale rollout restart install upgrade run exec start stop down up edit replace annotate label cordon import write add commit merge rebase release promote enable disable reset')
@@ -451,15 +473,27 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
   if (bases.includes('dd') && words.some((w) => w.startsWith('of='))) return [2, 'payload-shell-destructive', 'dd with an output device in payload']
   if (cmd === 'git') {
     const has = (w: string): boolean => rest.includes(w)
-    if (has('push') && rest.some((w) => w === '--force' || w === '-f' || w.startsWith('--force-with-lease') || w === '--delete' || w === '-d' || w === '--mirror' || w.startsWith('+') || w.startsWith(':'))) return [2, 'payload-shell-destructive', 'git force-push / remote delete in payload']
+    if (has('push') && rest.some((w) => w === '--force' || w === '-f' || w.startsWith('--force-') || w === '--delete' || w === '-d' || w === '--mirror' || w.startsWith('+') || w.startsWith(':'))) return [2, 'payload-shell-destructive', 'git force-push / remote delete in payload']
     if (has('reset') && has('--hard')) return [2, 'payload-shell-destructive', 'git reset --hard in payload']
+    // HARDENING(R-F1): ref deletion and reflog expiry destroy recovery points.
+    if ((has('update-ref') && has('-d')) || (has('reflog') && (has('expire') || has('delete')))) return [2, 'payload-shell-destructive', 'git ref / reflog deletion in payload']
     if (has('clean') && flags.some((f) => f.includes('f'))) return [2, 'payload-shell-destructive', 'git clean -f in payload']
     if (has('branch') && (has('-d') || has('--delete'))) return [2, 'payload-shell-destructive', 'git branch delete in payload']
     if (has('filter-branch') || has('filter-repo') || (has('stash') && (has('drop') || has('clear')))) return [2, 'payload-shell-destructive', 'git history rewrite in payload']
     if (rest.some((w) => CLI_READ_SUB.has(w)) && !rest.some((w) => SUB_WRITE.has(w))) return 'readonly'
     return [1, 'payload-shell-write', 'git command in payload']
   }
+  // HARDENING(R-F1): rsync --delete removes everything not in the source.
+  if (cmd === 'rsync' && flags.some((f) => f.startsWith('--delete'))) return [2, 'payload-shell-destructive', 'rsync --delete in payload']
   if (MULTI_CLIS.has(cmd)) {
+    // HARDENING(R-F1): destroy / delete flags and namespaced subcommands
+    // (terraform apply -destroy, aws s3 sync --delete, heroku apps:destroy,
+    // firebase firestore:delete, rails db:drop), resets of a database
+    // (supabase db reset, prisma migrate reset) and compose down -v.
+    if (flags.some((f) => f === '-destroy' || f === '--destroy' || f === '--delete' || f === '--delete-removed')) return [2, 'payload-shell-destructive', cmd + ' destroy/delete flag in payload']
+    if (rest.some((w) => w.includes(':') && !w.includes('/') && w.split(':').some((p) => SUB_DESTRUCTIVE.has(p) || p === 'reset'))) return [2, 'payload-shell-destructive', 'destructive ' + cmd + ' subcommand in payload']
+    if (rest.includes('reset') && rest.some((w) => w === 'db' || w === 'database' || w === 'migrate')) return [2, 'payload-shell-destructive', cmd + ' database reset in payload']
+    if (rest.includes('down') && flags.some((f) => f === '-v' || f === '--volumes' || f === '--rmi')) return [2, 'payload-shell-destructive', cmd + ' down with volume removal in payload']
     if (rest.some((w) => SUB_DESTRUCTIVE.has(w) || SUB_DESTRUCTIVE_PREFIX.some((p) => w.startsWith(p)))) return [2, 'payload-shell-destructive', `destructive ${cmd} subcommand in payload`]
     if (rest.some((w) => SUB_WRITE.has(w))) return [1, 'payload-shell-write', `${cmd} write subcommand in payload`]
     if (rest.some((w) => CLI_READ_SUB.has(w) || w.startsWith('describe-') || w.startsWith('list-') || w.startsWith('get-'))) return 'readonly'
@@ -533,11 +567,20 @@ const scanText = (raw: string, loose: boolean, depth = 0): { hit: PayloadHit | n
     }
   }
   if (API_DESTRUCTIVE.test(t)) hit = worse(hit, [2, 'payload-sql-destructive', 'collection drop / bulk delete call in payload'])
-  if (/\|\s*(sudo\s+)?(ba|z|da|k)?sh\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'pipe into a shell in payload'])
+  // HARDENING(R-F1): sudo may carry flags (curl x | sudo -E bash).
+  if (/\|\s*(sudo(\s+-[a-z-]{1,24})*\s+)?(env\s+)?(ba|z|da|k)?sh\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'pipe into a shell in payload'])
+  if (/(\$|<)\(\s*(curl|wget)\b/.test(t) && /\b(ba|z|da|k)?sh\b|\beval\b|\bsource\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'downloaded script executed in payload'])
+  if (/[?&]_method=delete\b/.test(t)) hit = worse(hit, [2, 'payload-http-delete', 'HTTP DELETE (method override) in payload'])
   if (/>\s*\/dev\/(sd|nvme|hd|disk|mapper)/.test(t) || /:\s*\(\s*\)\s*\{/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'raw device write / fork bomb in payload'])
   if (/\b(rmsync|rmdirsync|unlinksync|rmtree|removedirs|os\.remove|os\.unlink|os\.rmdir|fs\.rm|fs\.unlink|fs\.rmdir|deleteonexit)\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'file-removal API call in payload'])
   if (loose) {
     if (/\bbase64\s+(-d|--decode)\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'encoded command in payload'])
+    // HARDENING(R-F1): an empty redirection truncates the file (> prod.db, : > f,
+    // cat /dev/null > f); only /dev/null itself is harmless.
+    for (const piece of t.split(/\n|;|&&|\|\||\|/)) {
+      const m = /^\s*(?:(?::|true|cat\s+\/dev\/null|echo|printf)\s*)?>(?![>&])\s*([^\s;&|<>]+)/.exec(piece)
+      if (m && m[1] !== '/dev/null') hit = worse(hit, [2, 'payload-shell-destructive', 'file truncation by redirection in payload'])
+    }
     if (/@method\s+delete\b/.test(t) || /(^|\s)delete\s+(https?:\/\/|\/)\S/.test(t) || /(-x|--request)\s*delete\b/.test(t)) hit = worse(hit, [2, 'payload-http-delete', 'HTTP DELETE in payload'])
     else if (/@method\s+(post|put|patch)\b/.test(t) || /(^|\s)(post|put|patch)\s+(https?:\/\/|\/)\S/.test(t) || /(-x|--request)\s*(post|put|patch)\b/.test(t)) hit = worse(hit, [1, 'payload-http-write', 'HTTP write method in payload'])
     if (/\b(os\.system|subprocess|child_process|execsync|spawnsync|popen)\b/.test(t) || /\b(eval|exec)\s*\(/.test(t)) hit = worse(hit, [1, 'payload-shell-write', 'nested code execution in payload'])
