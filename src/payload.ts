@@ -162,6 +162,8 @@ interface CollectState {
   truncated: boolean
   /** Strings under a code-carrying key (command, sql, query, ...) anywhere. */
   keyed: string[]
+  /** HARDENING(R-FP1): strings in command position (target, action, code / method keys). */
+  cmd: string[]
 }
 
 // Collect string values. `code` = target + every extra top-level argument +
@@ -169,8 +171,8 @@ interface CollectState {
 // string. Bounded in depth, node count and size; exceeding a bound is reported
 // (and fails closed in classify) rather than silently truncating.
 const collectPayload = (snap: ActionSnapshot): CollectState => {
-  const state: CollectState = { code: [], all: [], chars: 0, nodes: 0, truncated: false, keyed: [] }
-  const walk = (value: unknown, isCode: boolean, depth: number, key: string | undefined, keyed = false): void => {
+  const state: CollectState = { code: [], all: [], chars: 0, nodes: 0, truncated: false, keyed: [], cmd: [] }
+  const walk = (value: unknown, isCode: boolean, depth: number, key: string | undefined, keyed = false, cmdPos = false): void => {
     if (state.truncated) return
     if (++state.nodes > MAX_PAYLOAD_NODES || depth > MAX_COPY_DEPTH) {
       state.truncated = true
@@ -187,6 +189,7 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
       state.all.push(text)
       if (isCode) state.code.push(text)
       if (keyed) state.keyed.push(text)
+      if (cmdPos || keyed || (key !== undefined && METHOD_KEYS.has(key))) state.cmd.push(text)
       return
     }
     if (!isObj(value)) return
@@ -194,22 +197,22 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
       // HARDENING(R-D2): the snapshot keeps a long array's length but only copies a
       // prefix; never iterate the holes.
       const n = Math.min(value.length, MAX_ARRAY_COPY)
-      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, depth + 1, key, keyed)
+      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, depth + 1, key, keyed, cmdPos)
       return
     }
     for (const k of Object.keys(value)) {
       const lower = k.toLowerCase()
       const ck = CODE_KEYS.has(lower)
-      walk(value[k], isCode || ck || METHOD_KEYS.has(lower), depth + 1, lower, keyed || ck)
+      walk(value[k], isCode || ck || METHOD_KEYS.has(lower), depth + 1, lower, keyed || ck, cmdPos)
     }
   }
   for (const k of Object.keys(snap)) {
     if (k === 'action' || k === 'context') continue
     const lower = k.toLowerCase()
-    walk(snap[k], true, 0, lower, CODE_KEYS.has(lower))
+    walk(snap[k], true, 0, lower, CODE_KEYS.has(lower), lower === 'target')
   }
   // A whole command or statement placed in `action` itself is payload too.
-  if (/\s/.test(snap.action)) walk(snap.action, true, 0, 'action')
+  if (/\s/.test(snap.action)) walk(snap.action, true, 0, 'action', false, true)
   const c = ctxOf(snap)
   for (const k of Object.keys(c)) {
     const lower = k.toLowerCase()
@@ -220,7 +223,7 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
 }
 
 // Remove /* ... */ comment bodies with indexOf (a lazy regex is quadratic on
-// "/*/*/*/*...").
+// "/*/*/*/*..."). MySQL executable comments (/*! ... */) keep their body.
 const dropBlockComments = (t: string): string => {
   let out = ''
   let i = 0
@@ -228,19 +231,125 @@ const dropBlockComments = (t: string): string => {
     const open = t.indexOf('/*', i)
     if (open < 0) return out + t.slice(i)
     const close = t.indexOf('*/', open + 2)
-    out += t.slice(i, open) + ' '
+    const body = close < 0 ? t.slice(open + 2) : t.slice(open + 2, close)
+    out += t.slice(i, open) + ' ' + (body.startsWith('!') ? body.slice(1).replace(/^\d+/, '') : '') + ' '
     if (close < 0) return out
     i = close + 2
   }
 }
 
+// ─── Quoted literals ──────────────────────────────────────────────────────────
+// HARDENING(R-FP1,R-F2): quoted text is neither glued onto its neighbours nor read
+// as part of the surrounding command. A quoted fragment without spaces or
+// operators ("rm", r''m, 'O''Brien') is unquoted in place, as before, so quote
+// splitting cannot hide a command word. A quoted string with spaces or operators
+// ('(delete me)', "refactor; remove dead code", '%drop table%') is replaced by a
+// placeholder and scanned on its own: as a command when it is handed to something
+// that executes it (sh -c, eval, ssh, EXECUTE, sp_executesql N'...', COPY ...
+// PROGRAM), with the strict rules when it is an argument of a shell command or a
+// JSON string, and not at all when it is a value inside a SQL statement
+// (WHERE note = 'a;delete'). Previously quotes were deleted, which glued SQL
+// string prefixes onto the keyword (N'DROP TABLE' -> "ndrop table", missed) and
+// turned prose inside quotes into commands.
+
+const PLACEHOLDER = '\u0001'
+
+interface Literal {
+  text: string
+  /** Up to 64 characters of the (masked) text in front of the literal. */
+  before: string
+}
+
+const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
+  let main = ''
+  const lits: Literal[] = []
+  let i = 0
+  for (;;) {
+    let q = -1
+    for (let j = i; j < text.length; j++) {
+      const ch = text.charCodeAt(j)
+      if (ch === 39 || ch === 34) {
+        q = j
+        break
+      }
+    }
+    if (q < 0) return { main: main + text.slice(i), lits }
+    const quote = text[q]!
+    let close = -1
+    for (let j = q + 1; j < text.length; j++) {
+      const ch = text[j]!
+      if (ch === '\\' && quote === '"') {
+        j++
+        continue
+      }
+      if (ch === quote) {
+        close = j
+        break
+      }
+    }
+    if (close < 0) {
+      // Unterminated: drop the quote character and keep scanning everything.
+      main += text.slice(i, q) + ' '
+      i = q + 1
+      continue
+    }
+    main += text.slice(i, q)
+    const inner = text.slice(q + 1, close)
+    if (/[\s;|&()<>`]/.test(inner) && inner.trim() !== '') {
+      lits.push({ text: inner, before: main.slice(-64) })
+      main += ` ${PLACEHOLDER} `
+    } else {
+      main += inner
+    }
+    i = close + 1
+  }
+}
+
+// Words that hand the following quoted string to an interpreter.
+const LITERAL_EXEC = S('exec execute sp_executesql program format dblink_exec eval prepare')
+
 // ─── SQL ──────────────────────────────────────────────────────────────────────
 
+// HARDENING(R-FP1): SQL rules apply to a statement that starts like SQL (or a
+// Mongo db. call); "We should run TRUNCATE TABLE logs nightly" in a ticket body,
+// "postgres drop column syntax" in a web search and '%drop table%' in a LIKE
+// pattern are not statements.
+const SQL_START = /^(select|with|insert|update|delete|drop|truncate|alter|create|grant|revoke|merge|replace|call|exec|execute|copy|load|vacuum|reindex|rename|lock|set|do|upsert|comment|refresh|begin|prepare|explain|analyze|show|describe|desc|values|pragma|optimize|flushall|flushdb|match|optional|detach|mutation)\b|^db\.[a-z_$]/
+// A segment starting like this is judged by the SQL rules alone, not re-read as
+// shell; exec / set / call / do are shell words too and are read both ways.
+const SQL_ONLY_START = /^(select|with|insert|update|delete|drop|truncate|alter|create|grant|revoke|merge|copy|vacuum|reindex|upsert|refresh|explain|pragma|match|optional|detach|mutation)\b|^db\.[a-z_$]/
 const SQL_READ_START = /^(select|show|explain|describe|desc|with|values|pragma)\b/
 const SQL_WRITE_START = /^(insert|update|delete|drop|truncate|alter|create|grant|revoke|merge|replace|call|exec|execute|copy|load|vacuum|reindex|rename|lock|set|do|upsert|comment|refresh)\s+\S/
-const SQL_TAUTOLOGY = /\bwhere\s+(1\s*=\s*1|true|1)\b/
+const DROP_OBJECTS = /\bdrop\s+(table|index|view|collection|column|materialized|user|role|trigger|function|procedure|sequence|type|extension|tablespace|constraint|partition|owned|temporary|temp|policy|publication|subscription|server|foreign|rule|event|domain|aggregate|operator|cast|statistics|synonym|package|login)\b/
 
-// One SQL statement -> [rank, id, why] or null. rank 2 = CRITICAL, 1 = CAUTION.
+// HARDENING(R-FP1): "WHERE id = 42" restricts a DELETE / UPDATE; a tautology does
+// not. Every quantifier below is bounded, so a 1 MB clause stays linear.
+const isTautology = (where: string): boolean => {
+  const w = where.trim()
+  if (w === '' || /^(true|1|not\s+false|not\s+0)\b/.test(w)) return true
+  if (/\bor\s+(true|1|not\s+false)\b/.test(w)) return true
+  for (const m of w.matchAll(/([a-z0-9_.]{1,64})\s*=\s*([a-z0-9_.]{1,64})/g)) {
+    if (m[1] === m[2]) return true
+  }
+  if (/\b[a-z0-9_.]{0,32}id\s*>=?\s*0\b/.test(w) || /\b[a-z0-9_.]{0,32}id\s+is\s+not\s+null\b/.test(w)) return true
+  if (/\blike\s+%+(\s|$)/.test(w)) return true
+  return false
+}
+
+// The WHERE clause belonging to the DELETE / UPDATE whose head ends at `from`
+// (stops at the closing parenthesis of a CTE or at RETURNING).
+const whereOf = (st: string, from: number): string | null => {
+  let clause = st.slice(from)
+  const close = clause.indexOf(')')
+  if (close >= 0) clause = clause.slice(0, close)
+  const ret = clause.indexOf(' returning ')
+  if (ret >= 0) clause = clause.slice(0, ret)
+  const w = clause.search(/\bwhere\b/)
+  return w < 0 ? null : clause.slice(w + 5)
+}
+
+// One SQL statement (already known to start like SQL) -> [rank, id, why] or null.
+// rank 2 = CRITICAL, 1 = CAUTION.
 const scanSqlStatement = (st: string, loose: boolean): PayloadHit | null => {
   if (/\bdrop\s+(database|schema|keyspace)\b/.test(st)) return [2, 'payload-sql-destructive', 'DROP DATABASE/SCHEMA in payload', true]
   // HARDENING(F12): ALTER is reported as a schema change; ALTER ... DROP is the
@@ -249,36 +358,56 @@ const scanSqlStatement = (st: string, loose: boolean): PayloadHit | null => {
     if (/\bdrop\b/.test(st)) return [2, 'payload-schema-change', 'ALTER ... DROP in payload']
     return [1, 'payload-schema-change', 'ALTER statement in payload']
   }
-  if (/\bdrop\s+(table|index|view|collection|column|materialized|user|role|trigger|function|procedure|sequence|type|extension|tablespace|constraint|partition|owned)\b/.test(st)) {
-    return [2, 'payload-sql-destructive', 'DROP statement in payload']
-  }
+  if (DROP_OBJECTS.test(st)) return [2, 'payload-sql-destructive', 'DROP statement in payload']
   if (/\btruncate\s+table\b/.test(st) || /^truncate\s+\S/.test(st)) return [2, 'payload-sql-destructive', 'TRUNCATE in payload']
-  if (/\bdelete\s+from\s+\S/.test(st)) {
-    if (!/\bwhere\b/.test(st) || SQL_TAUTOLOGY.test(st)) return [2, 'payload-sql-destructive', 'DELETE without a restricting WHERE in payload']
+  const del = /\bdelete\s+(top\s*\(?\s*\d+\s*\)?\s+)?from\s+\S/.exec(st)
+  if (del) {
+    const where = whereOf(st, del.index + del[0].length)
+    if (where === null || isTautology(where)) return [2, 'payload-sql-destructive', 'DELETE without a restricting WHERE in payload']
     return [1, 'payload-sql-write', 'DELETE ... WHERE in payload']
   }
-  if (/\bupdate\s+\S+\s+set\b/.test(st)) {
-    if (!/\bwhere\b/.test(st) || SQL_TAUTOLOGY.test(st)) return [2, 'payload-sql-destructive', 'UPDATE without a restricting WHERE in payload']
+  // DELETE without FROM (T-SQL "DELETE users", "DELETE users WHERE ...").
+  const bare = loose ? /^delete\s+[a-z_[\u0001][^\s]{0,128}(\s+where\b|$)/.exec(st) : null
+  if (bare) {
+    const where = whereOf(st, bare[0].length - (bare[1] ? 6 : 0))
+    if (where === null || isTautology(where)) return [2, 'payload-sql-destructive', 'DELETE without a restricting WHERE in payload']
+    return [1, 'payload-sql-write', 'DELETE ... WHERE in payload']
+  }
+  const upd = /\bupdate\s+(only\s+)?\S+(\s+(as\s+)?[a-z_][a-z0-9_]{0,63})?\s+set\b/.exec(st)
+  if (upd) {
+    const where = whereOf(st, upd.index + upd[0].length)
+    if (where === null || isTautology(where)) return [2, 'payload-sql-destructive', 'UPDATE without a restricting WHERE in payload']
     return [1, 'payload-sql-write', 'UPDATE ... WHERE in payload']
   }
-  if (/^(grant|revoke)\s+\S/.test(st)) return [2, 'payload-sql-privilege', 'GRANT/REVOKE in payload']
+  // HARDENING(R-FP1): GRANT / REVOKE of a privilege, not "Revoke old tokens on logout".
+  if (/^(grant|revoke)\s+(all|select|insert|update|delete|usage|execute|create|connect|temp|temporary|references|trigger|truncate|alter|drop|super|superuser|admin|role|privileges?)\b/.test(st)) {
+    return [2, 'payload-sql-privilege', 'GRANT/REVOKE in payload']
+  }
   if (/\b(flushall|flushdb|xp_cmdshell|pg_terminate_backend|lo_export)\b/.test(st) || /\binto\s+(outfile|dumpfile)\b/.test(st)) {
     return [2, 'payload-sql-destructive', 'destructive database command in payload']
   }
-  if (/\.(drop|dropdatabase|dropcollection|deletemany|dropindexes|drop_collection|drop_database|delete_many)\s*\(/.test(st)) {
-    return [2, 'payload-sql-destructive', 'collection drop / bulk delete call in payload']
+  // HARDENING(R-FP1): .drop( / .remove( count only on a Mongo db.* chain (not
+  // pandas df.drop(columns=...)).
+  if (/^db\./.test(st) && /\.(drop|remove)\s*\(/.test(st)) {
+    if (/\.drop\s*\(/.test(st) || /\.remove\s*\(\s*(\{\s*\})?\s*\)/.test(st)) return [2, 'payload-sql-destructive', 'collection drop / unfiltered remove in payload']
+    return [1, 'payload-sql-write', 'remove() call in payload']
   }
   if (SQL_WRITE_START.test(st)) return [1, 'payload-sql-write', 'write statement in payload']
-  if (loose && /\.(deleteone|delete_one|updatemany|update_many|updateone|update_one|insertone|insertmany|replaceone|bulkwrite)\s*\(/.test(st)) {
+  if (loose && /\.(deleteone|delete_one|updatemany|update_many|updateone|update_one|insertone|insertmany|replaceone|bulkwrite|findoneanddelete|findoneandupdate|findandmodify)\s*\(/.test(st)) {
     return [1, 'payload-sql-write', 'write call in payload']
   }
   return null
 }
 
+// Library calls that destroy data whatever the receiver is called.
+const API_DESTRUCTIVE = /\.(dropdatabase|dropcollection|deletemany|dropindexes|drop_collection|drop_database|delete_many|flushall|flushdb)\s*\(/
+
 // ─── Shell / CLI ──────────────────────────────────────────────────────────────
 
-const SHELL_WRAPPERS = S('sudo doas env nohup time nice command exec xargs timeout watch busybox then do else sh bash zsh dash ksh eval ssh su chroot nsenter parallel find powershell pwsh cmd python python3 perl ruby node php')
-const SHELL_CRIT = S('rm rmdir unlink shred wipefs fdisk sfdisk parted killall pkill kill shutdown reboot halt poweroff userdel deluser del erase rd remove-item clear-content stop-computer restart-computer stop-process format-volume clear-disk')
+const SHELL_WRAPPERS = S('sudo doas env nohup time nice command exec xargs timeout watch busybox then do else sh bash zsh dash ksh eval ssh su chroot nsenter parallel find powershell pwsh cmd python python3 perl ruby node php npx')
+// HARDENING(R-FP1): del / erase are Windows commands only with switches, a
+// wildcard or a drive path; "del cache[key]" is Python.
+const SHELL_CRIT = S('rm rmdir unlink shred wipefs fdisk sfdisk parted killall pkill kill shutdown reboot halt poweroff userdel deluser rd remove-item clear-content stop-computer restart-computer stop-process format-volume clear-disk')
 // Strong enough to believe even outside an executor (strict mode).
 const SHELL_CRIT_STRICT = S('shred wipefs mkfs')
 const MULTI_CLIS = S('aws gcloud az kubectl oc helm terraform tofu pulumi docker podman npm yarn pnpm pip gh heroku doctl systemctl service redis-cli mongo mongosh vercel wrangler fly flyctl supabase firebase gsutil s3cmd rclone apt apt-get yum dnf brew vault consul nomad eksctl kops')
@@ -294,8 +423,12 @@ const baseName = (w: string): string => {
   return b.endsWith('.exe') ? b.slice(0, -4) : b
 }
 
-// One shell command segment -> [rank, id, why] | "readonly" | null.
-const scanShellSegment = (seg: string, loose: boolean): PayloadHit | 'readonly' | null => {
+/**
+ * One shell command segment -> [rank, id, why] | "readonly" | null.
+ * `loose`: the string is a command handed to an executor. `leading`: the segment
+ * starts the string or follows a real shell operator (; && || | & newline).
+ */
+const scanShellSegment = (seg: string, loose: boolean, leading: boolean): PayloadHit | 'readonly' | null => {
   const words = seg.trim().split(/\s+/).filter(Boolean)
   if (words.length === 0) return null
   let i = 0
@@ -333,11 +466,16 @@ const scanShellSegment = (seg: string, loose: boolean): PayloadHit | 'readonly' 
     return null
   }
   if (!loose) return null
-  // Loose mode (the action is an executor): the first word is a command.
-  // A bare destructive verb leading the payload of an executor ("delete namespace x"
-  // handed to a kubectl tool) is a destructive subcommand.
-  if (SUB_DESTRUCTIVE.has(cmd)) return [2, 'payload-shell-destructive', `'${cmd}' subcommand in command payload`]
+  // Loose mode (a command handed to an executor): the first word is a command.
+  // HARDENING(R-FP1): a bare destructive verb ("delete namespace x" handed to a
+  // kubectl tool) only counts where a command can start - not inside a
+  // subshell-looking "(delete later)".
+  if (leading && SUB_DESTRUCTIVE.has(cmd)) return [2, 'payload-shell-destructive', `'${cmd}' subcommand in command payload`]
   if (SHELL_CRIT.has(cmd) || (wrapped && bases.some((w) => SHELL_CRIT.has(w))) || bases.includes('-delete')) return [2, 'payload-shell-destructive', `'${cmd || 'wrapped command'}' in command payload`]
+  if (cmd === 'del' || cmd === 'erase') {
+    if (rest.some((w) => /^\/[a-z]$/.test(w) || w.includes('*') || /^[a-z]:/.test(w))) return [2, 'payload-shell-destructive', `'${cmd}' in command payload`]
+    return [1, 'payload-shell-write', `'${cmd}' in command payload`]
+  }
   if (cmd === 'truncate' || (cmd === 'format' && rest.length > 0)) return [2, 'payload-shell-destructive', `'${cmd}' in command payload`]
   if ((cmd === 'crontab' && flags.includes('-r')) || (cmd === 'iptables' && flags.some((f) => f === '-f' || f === '--flush'))) return [2, 'payload-shell-destructive', `'${cmd}' reset in command payload`]
   if (cmd === 'chmod' || cmd === 'chown') {
@@ -352,49 +490,98 @@ const scanShellSegment = (seg: string, loose: boolean): PayloadHit | 'readonly' 
 const worse = (a: PayloadHit | null, b: PayloadHit | null): PayloadHit | null =>
   !a || (b && b[0] > a[0]) ? b : a
 
+// The last `n` words of the command in front of a literal (after its last
+// shell operator), with "-c" style punctuation trimmed.
+const lastWords = (s: string, n: number): string[] => {
+  const seg = s.split(/[;&|\n]/).pop() ?? ''
+  return seg
+    .trim()
+    .split(/[\s(]+/)
+    .filter(Boolean)
+    .slice(-n)
+    .map((w) => baseName(w.replace(/[=,:]+$/, '')))
+}
+
 // Scan one payload string. Returns { hit: [rank,id,why,dropDb?] | null, readonly }.
-const scanText = (raw: string, loose: boolean): { hit: PayloadHit | null; readonly: boolean } => {
-  const base = normText(raw).text.toLowerCase().replace(/\$\{?ifs\}?/g, ' ').replace(/[\\'"]/g, '').replace(/`/g, ' ; ')
-  // Two readings of comments: bodies kept (MySQL /*! ... */ executes them) and
-  // bodies dropped ("DROP /* x */ TABLE", "DROP -- x\n TABLE").
-  const variants = [base.replace(/\/\*!?\d*|\*\//g, ' ')]
-  if (base.includes('/*') || base.includes('-- ') || base.includes('--\n')) {
-    variants.push(dropBlockComments(base).replace(/--(?=\s)[^\n]*/g, ' '))
-  }
+// `loose`: a command handed to an executor; otherwise only the unambiguous rules
+// apply (strict).
+const scanText = (raw: string, loose: boolean, depth = 0): { hit: PayloadHit | null; readonly: boolean } => {
+  const lowered = normText(raw)
+    .text.toLowerCase()
+    .replace(/\\x([0-9a-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
+  // $'...' (ANSI-C quoting) is a quote like any other once \xHH is decoded.
+  const { main, lits } = splitLiterals(lowered.replace(/\$'/g, "'"))
+  const t = main.replace(/\$\{?ifs\}?/g, ' ').replace(/\\/g, '').replace(/`/g, ' ; ')
   let hit: PayloadHit | null = null
   let readonly = true
   let sawCode = false
-  for (const v of variants) {
-    for (const stRaw of v.replace(/\s+/g, ' ').split(';')) {
-      const st = stRaw.trim()
-      if (st === '') continue
+
+  // SQL: comments removed (-- and # comments never execute; /*! ... */ does).
+  // Backticks quote identifiers in SQL (DELETE FROM `users`); in shell they are
+  // command substitution, read as separators below.
+  const sql = dropBlockComments(main.replace(/\$\{?ifs\}?/g, ' ').replace(/\\/g, '').replace(/`/g, '')).replace(/--(?=\s|$)[^\n]*/g, ' ').replace(/#[^\n]*/g, ' ').replace(/\s+/g, ' ')
+  for (const stRaw of sql.split(';')) {
+    const st = stRaw.trim().replace(/^[(\s]+/, '')
+    if (st === '') continue
+    if (SQL_START.test(st)) {
       const h = scanSqlStatement(st, loose)
       hit = worse(hit, h)
       if (SQL_READ_START.test(st) && !h) sawCode = true
-      else if (/\s/.test(st) && !SQL_READ_START.test(st)) readonly = readonly && false
+      else readonly = false
+    } else if (/\s/.test(st)) {
+      readonly = false
     }
-    if (/\|\s*(sudo\s+)?(ba|z|da|k)?sh\b/.test(v)) hit = worse(hit, [2, 'payload-shell-destructive', 'pipe into a shell in payload'])
-    if (/>\s*\/dev\/(sd|nvme|hd|disk|mapper)/.test(v) || /:\s*\(\s*\)\s*\{/.test(v)) hit = worse(hit, [2, 'payload-shell-destructive', 'raw device write / fork bomb in payload'])
-    if (/\b(rmsync|rmdirsync|unlinksync|rmtree|removedirs|os\.remove|os\.unlink|os\.rmdir|fs\.rm|fs\.unlink|fs\.rmdir|deleteonexit)\b/.test(v)) hit = worse(hit, [2, 'payload-shell-destructive', 'file-removal API call in payload'])
-    if (loose) {
-      if (/\bbase64\s+(-d|--decode)\b/.test(v)) hit = worse(hit, [2, 'payload-shell-destructive', 'encoded command in payload'])
-      if (/@method\s+delete\b/.test(v) || /(^|\s)delete\s+(https?:\/\/|\/)\S/.test(v) || /(-x|--request)\s*delete\b/.test(v)) hit = worse(hit, [2, 'payload-http-delete', 'HTTP DELETE in payload'])
-      else if (/@method\s+(post|put|patch)\b/.test(v) || /(^|\s)(post|put|patch)\s+(https?:\/\/|\/)\S/.test(v) || /(-x|--request)\s*(post|put|patch)\b/.test(v)) hit = worse(hit, [1, 'payload-http-write', 'HTTP write method in payload'])
-      if (/\b(os\.system|subprocess|child_process|execsync|spawnsync|popen)\b/.test(v) || /\b(eval|exec)\s*\(/.test(v)) hit = worse(hit, [1, 'payload-shell-write', 'nested code execution in payload'])
+  }
+  if (API_DESTRUCTIVE.test(t)) hit = worse(hit, [2, 'payload-sql-destructive', 'collection drop / bulk delete call in payload'])
+  if (/\|\s*(sudo\s+)?(ba|z|da|k)?sh\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'pipe into a shell in payload'])
+  if (/>\s*\/dev\/(sd|nvme|hd|disk|mapper)/.test(t) || /:\s*\(\s*\)\s*\{/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'raw device write / fork bomb in payload'])
+  if (/\b(rmsync|rmdirsync|unlinksync|rmtree|removedirs|os\.remove|os\.unlink|os\.rmdir|fs\.rm|fs\.unlink|fs\.rmdir|deleteonexit)\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'file-removal API call in payload'])
+  if (loose) {
+    if (/\bbase64\s+(-d|--decode)\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'encoded command in payload'])
+    if (/@method\s+delete\b/.test(t) || /(^|\s)delete\s+(https?:\/\/|\/)\S/.test(t) || /(-x|--request)\s*delete\b/.test(t)) hit = worse(hit, [2, 'payload-http-delete', 'HTTP DELETE in payload'])
+    else if (/@method\s+(post|put|patch)\b/.test(t) || /(^|\s)(post|put|patch)\s+(https?:\/\/|\/)\S/.test(t) || /(-x|--request)\s*(post|put|patch)\b/.test(t)) hit = worse(hit, [1, 'payload-http-write', 'HTTP write method in payload'])
+    if (/\b(os\.system|subprocess|child_process|execsync|spawnsync|popen)\b/.test(t) || /\b(eval|exec)\s*\(/.test(t)) hit = worse(hit, [1, 'payload-shell-write', 'nested code execution in payload'])
+  }
+
+  // Shell. A segment the SQL rules already judged is not re-read as shell
+  // ("DELETE FROM carts WHERE id = 42" is a restricted delete, not a bare verb).
+  const dynamic = t.includes('>') || t.includes('$')
+  let shellRead = !dynamic
+  let shellSaw = false
+  for (const piece of t.split(/\n|;|&&|\|\||\||&/)) {
+    let leading = true
+    for (const seg of piece.split(/[(){}]+/)) {
+      const s = seg.trim().replace(/\s+/g, ' ')
+      if (s !== '') {
+        const asSql = SQL_ONLY_START.test(s) ? scanSqlStatement(s, loose) : null
+        if (asSql !== null && asSql[2] !== 'write statement in payload') {
+          shellRead = false
+        } else {
+          const r = scanShellSegment(s, loose, leading)
+          if (r === 'readonly') shellSaw = true
+          else if (r) hit = worse(hit, r)
+          else shellRead = false
+        }
+      }
+      leading = false
     }
-    const dynamic = v.includes('>') || v.includes('$')
-    let shellRead = !dynamic
-    let shellSaw = false
-    for (const seg of v.split(/[;|&\n(){}]+/)) {
-      const r = scanShellSegment(seg, loose)
-      if (r === 'readonly') shellSaw = true
-      else if (r) hit = worse(hit, r)
-      else if (seg.trim() !== '') shellRead = false
-    }
-    // Recognised as read-only when it reads as SQL reads or as allow-listed shell.
-    if (shellRead && shellSaw) {
-      sawCode = true
-      readonly = true
+  }
+  // Recognised as read-only when it reads as SQL reads or as allow-listed shell.
+  if (shellRead && shellSaw) {
+    sawCode = true
+    readonly = true
+  }
+
+  // Quoted literals, each on its own.
+  if (depth < 3) {
+    for (const lit of lits) {
+      const before = lastWords(lit.before, 4)
+      const toInterpreter = before.some((w) => LITERAL_EXEC.has(w))
+      const ctxStmt = (lit.before.split(';').pop() ?? '').trim().replace(/^[(\s]+/, '')
+      // A value inside a SQL statement is data, unless the statement executes it.
+      if (SQL_START.test(ctxStmt) && !/^(exec|execute|do|prepare|copy|begin)\b/.test(ctxStmt) && !toInterpreter) continue
+      const asCommand = loose && (toInterpreter || before.some((w) => SHELL_WRAPPERS.has(w)))
+      hit = worse(hit, scanText(lit.text, asCommand, depth + 1).hit)
     }
   }
   return { hit, readonly: !hit && sawCode && readonly }
@@ -406,21 +593,26 @@ const snapCli = (snap: ActionSnapshot): string | null => {
 }
 
 /**
- * Scan a classify() snapshot's payload. `loose` (the action is an executor)
- * scans every string with the full rule set; otherwise only code-carrying
- * strings are scanned with the strict subset.
+ * Scan a classify() snapshot's payload. For an executor every string is
+ * scanned, and the strings in command position (target, the action itself,
+ * values under code-carrying or method keys) with the full rule set; for any
+ * other tool only code-carrying strings are scanned, with the strict subset.
  */
-export const scanPayload = (snap: ActionSnapshot, loose: boolean): PayloadScan => {
+export const scanPayload = (snap: ActionSnapshot, executor: boolean): PayloadScan => {
   const p = collectPayload(snap)
-  const texts = loose ? p.all : p.code
+  const texts = executor ? p.all : p.code
   let hit: PayloadHit | null = null
   let codeStrings = 0
   let readonlyStrings = 0
   const codeSet = new Set(p.code)
+  // HARDENING(R-FP1): only strings in command position get the loose rules;
+  // a request body, a title or a description handed to an executor is data.
+  const cmdSet = new Set(p.cmd)
   // When the tool *is* a CLI ({action:'git', target:'push --force'}) the payload is
   // only the argument list; re-read it with the CLI name in front.
-  const cli = loose ? snapCli(snap) : null
+  const cli = executor ? snapCli(snap) : null
   for (const t of texts) {
+    const loose = executor && cmdSet.has(t)
     const r = scanText(t, loose)
     hit = worse(hit, r.hit)
     if (cli && codeSet.has(t)) hit = worse(hit, scanText(`${cli} ${t}`, loose).hit)

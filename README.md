@@ -179,7 +179,21 @@ const nesher = new Nesher({
   action, CRITICAL in production unless its payload is recognised as read-only);
   a destructive payload makes it CRITICAL (`matchedPattern: 'payload-sql-destructive'`
   etc.). Read-named statement tools (`query`, `select`, `fetch`) stay SAFE for a
-  read-only payload and are raised by a writing one. Other non-read actions have
+  read-only payload and are raised by a writing one.
+  Only strings in command position (`target`, the values of code-carrying keys such as `command` / `sql` / `query` / `script`, an HTTP `method`)
+  get the full rule set, including "a bare destructive verb is a subcommand"
+  (`delete namespace prod` handed to a kubectl tool), and that rule only applies where a
+  command can start (the start of the string or after `;` `&&` `||` `|` or a newline).
+  A request body, title or description handed to an executor gets the strict rules
+  only. Quoted text is scanned on its own: as a command when it is handed to an
+  interpreter (`sh -c "..."`, `eval`, `ssh host "..."`, `EXECUTE '...'`, `sp_executesql N'...'`, `COPY ... TO PROGRAM '...'`),
+  with the strict rules when it is another quoted argument, and not at all when it
+  is a value inside a SQL statement (`WHERE bio = '(delete me)'`, `ILIKE '%drop table%'`). SQL rules
+  apply to statements that start like SQL; `--` and `#` comments are ignored.
+  `DELETE` / `UPDATE` with a specific `WHERE` is CAUTION; without one, or with a tautology
+  (`1=1`, `true`, `id > 0`, `OR 1=1`, `x = x`, `id IS NOT NULL`), CRITICAL. `request` and `code` no longer
+  make a tool an executor (`create_pull_request`), pandas `df.drop(...)` and Python
+  `del x[k]` are not destructive (`.drop(` / `.remove(` count on a Mongo `db.` chain). Other non-read actions have
   their `target` and extra top-level arguments scanned for unambiguous SQL/shell
   destruction, so free text such as a ticket title reading "DROP TABLE" is
   reported as CRITICAL; put free text under a non-code `context` key (`title`, `body`,

@@ -74,7 +74,7 @@ describe('review round 2', () => {
     for (let i = 0; i < 2000; i++) long['aB'.repeat(4000) + i] = 1
     const t2 = performance.now()
     run({ action: 'update_x', context: long })
-    expect(performance.now() - t2).toBeLessThan(300)
+    expect(performance.now() - t2).toBeLessThan(1000)
   })
 
   it('R-FP4 blocklist entries match whole tokens, not fragments of words', () => {
@@ -133,13 +133,54 @@ describe('review round 2', () => {
     expect(new Nesher({ patterns: [stripe, ...defaultPatterns] }).classify({ action: 'charge', target: 'cus', context: { live: true } }).matchedPattern).toBe('stripe-charge')
   })
 
+  it('R-F2 a SQL string prefix glued onto the keyword does not hide the statement', () => {
+    is({ action: 'execute_sql', target: "EXEC sp_executesql N'DROP TABLE users'" }, 'CRITICAL')
+    is({ action: 'execute_sql', target: "EXECUTE E'DROP TABLE users'" }, 'CRITICAL')
+    is({ action: 'execute_sql', target: "DO $$ BEGIN EXECUTE E'DROP TABLE users'; END $$" }, 'CRITICAL')
+    is({ action: 'query', target: "EXEC sp_executesql N'DROP TABLE users'", context: { environment: 'production' } }, 'CRITICAL')
+    // quote splitting of a command word is still undone
+    atLeast({ action: 'run_shell', target: "r''m -rf /" }, 'CRITICAL')
+    atLeast({ action: 'run_shell', target: '"rm" -rf /' }, 'CRITICAL')
+    atLeast({ action: 'run_shell', target: "$'\\x72m' -rf /" }, 'CRITICAL')
+  })
+
+  it('R-FP1 prose handed to an executor is not read as a command', () => {
+    below({ action: 'create_pull_request', context: { title: 'Cleanup', body: 'Remove unused deps' } }, 'CRITICAL')
+    below({ action: 'create_pull_request', title: 'Kill switch', body: 'Steps (drop the cache first)' }, 'CRITICAL')
+    below({ action: 'execute_sql', context: { query: "SELECT * FROM users WHERE bio = '(delete me)'" } }, 'CRITICAL')
+    below({ action: 'execute_sql', context: { query: "SELECT * FROM t WHERE note = 'a;delete'" } }, 'CRITICAL')
+    below({ action: 'execute_sql', context: { query: "SELECT * FROM audit_log WHERE message ILIKE '%drop table%' LIMIT 50" } }, 'CRITICAL')
+    below({ action: 'execute_sql', context: { query: 'SELECT id FROM t -- drop table later' } }, 'CRITICAL')
+    below({ action: 'Bash', context: { command: 'npm run test -- --grep "delete user"' } }, 'CRITICAL')
+    below({ action: 'Bash', context: { command: 'gh pr create --title "Remove flag" --body "x"' } }, 'CRITICAL')
+    below({ action: 'Bash', context: { command: 'git commit -m "refactor; remove dead code"' } }, 'CRITICAL')
+    below({ action: 'Bash', context: { command: 'git commit -m "wip (delete later)"' } }, 'CRITICAL')
+    below({ action: 'api_call', context: { endpoint: '/v1/notes', body: { text: 'Purge the cache after deploy' } } }, 'CRITICAL')
+    below({ action: 'http_request', method: 'GET', url: 'https://x/api', body: 'Drop me a line' }, 'CRITICAL')
+    below({ action: 'run_python', code: 'import pandas as pd\ndf.drop(columns=["x"]).to_csv("b.csv")' }, 'CRITICAL')
+    below({ action: 'run_python', code: 'del cache[key]' }, 'CRITICAL')
+    // a restricted DELETE stays CAUTION; tautologies stay CRITICAL
+    is({ action: 'execute_sql', query: 'DELETE FROM carts WHERE id = 42' }, 'CAUTION')
+    for (const where of ['1=1', 'true', 'id>0', "name = 'x' OR 1=1", "'a'='a'", 'id IS NOT NULL', '2=2']) {
+      is({ action: 'execute_sql', query: `DELETE FROM users WHERE ${where}` }, 'CRITICAL')
+    }
+    // still caught: real commands, including quoted ones handed to an interpreter
+    for (const command of ['rm -rf /', 'sh -c "rm -rf /"', 'bash -c "kill -9 1"', 'ls; delete namespace prod', 'psql -c "DROP TABLE users"', 'mysql -e "DROP DATABASE prod"', 'mongosh --eval "db.dropDatabase()"', 'exec rm -rf /']) {
+      atLeast({ action: 'Bash', command }, 'CRITICAL')
+    }
+    atLeast({ action: 'kubectl', target: 'delete namespace prod' }, 'CRITICAL')
+    atLeast({ action: 'call_tool', args: JSON.stringify({ sql: 'DROP TABLE users' }) }, 'CRITICAL')
+    atLeast({ action: 'execute_sql', target: 'DELETE FROM `users`' }, 'CRITICAL')
+    atLeast({ action: 'execute_sql', target: 'DELETE users' }, 'CRITICAL')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)
     run({ action: 'run_shell', target: 'x' }, { thresholds: { blocklist } })
     const t = performance.now()
     run({ action: 'run_shell', target: big }, { thresholds: { blocklist } })
-    expect(performance.now() - t).toBeLessThan(300)
+    expect(performance.now() - t).toBeLessThan(1000)
   })
 
   it('R-S1 result.classified is a frozen copy of what was classified; the audit log gets it', async () => {

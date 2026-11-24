@@ -147,7 +147,9 @@ export const WRITE_VERBS = S('create insert add update modify edit patch set put
 // whatever read-looking token sits next to it ("get_and_erase", "clear_list").
 const MUTATING = new Set<string>([...WRITE_VERBS, ...S('delete remove destroy drop truncate purge wipe erase kill terminate reset clear flush empty overwrite shred send pay buy sell submit approve sign grant revoke rotate disable close cancel void archive expire ban suspend deactivate activate shutdown reboot restart stop run exec execute eval alter migrate lock unlock forget block withdraw trigger fire invoke rollback restore revert undo commit force unregister unsubscribe uninstall detach unlink unmount launch promote demote escalate elevate impersonate unshare invite notify reply forward accept reject decline confirm book reserve nuke rm del unlist delist blacklist whitelist deselect')])
 // HARDENING(F01): tool names that carry their real payload somewhere else.
-const EXECUTORS = S('exec execute run eval evaluate shell bash sh zsh cmd command powershell pwsh terminal console script sql query select psql mysql sqlite mongo mongosh redis cypher graphql ssh kubectl terraform git docker aws gcloud az helm http https request curl wget api call invoke rpc python node js javascript code interpreter repl subprocess spawn system raw statement mutation fetch')
+// HARDENING(R-FP1): 'request' (create_pull_request, request_review) and 'code'
+// (get_code_scanning_alert, code_review) are nouns far more often than executors.
+const EXECUTORS = S('exec execute run eval evaluate shell bash sh zsh cmd command powershell pwsh terminal console script sql query select psql mysql sqlite mongo mongosh redis cypher graphql ssh kubectl terraform git docker aws gcloud az helm http https curl wget api call invoke rpc python node js javascript interpreter repl subprocess spawn system raw statement mutation fetch')
 const DEL_STEMS = ['delete', 'remove', 'destroy', 'deletion', 'removal']
 const PROD_TOKENS = S('production prod prd live')
 const ALL_TOKENS = S('all everything everyone everybody')
