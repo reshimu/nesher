@@ -59,7 +59,7 @@ const elevateLevel = (level: RiskLevel): RiskLevel => {
   }
 }
 
-/** HARDENING(R-PROSE): default thresholds.proseKeys. */
+/** HARDENING(R-FP2 prose): default thresholds.proseKeys. */
 export const DEFAULT_PROSE_KEYS: readonly string[] = ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
 
 // ─── Default Thresholds ───────────────────────────────────────────────────────
@@ -91,7 +91,7 @@ const DEFAULT_THRESHOLDS: ResolvedThresholds = {
   // HARDENING(R-FP2): owner decision - elevate only what a built-in pattern or a
   // payload finding named. 'all' is the 0.2.0 behaviour.
   productionElevation: 'named',
-  // HARDENING(R-PROSE): owner decision - these argument names carry prose for a
+  // HARDENING(R-FP2 prose): owner decision - these argument names carry prose for a
   // tool that is not an executor (a ticket body that mentions DROP TABLE).
   proseKeys: new Set(DEFAULT_PROSE_KEYS),
 }

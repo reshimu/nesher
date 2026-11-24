@@ -222,7 +222,7 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
   for (const k of Object.keys(snap)) {
     if (k === 'action' || k === 'context') continue
     const lower = k.toLowerCase()
-    // HARDENING(R-PROSE): for a tool that is not an executor, an argument named
+    // HARDENING(R-FP2 prose): for a tool that is not an executor, an argument named
     // like prose (title, body, description, ...) is data, not code. Executors and
     // code-carrying keys are always scanned.
     const isProse = !executor && prose.has(lower) && !CODE_KEYS.has(lower)

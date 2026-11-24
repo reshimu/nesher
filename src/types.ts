@@ -298,7 +298,7 @@ export interface ThresholdConfig {
   productionElevation?: 'all' | 'named'
 
   /**
-   * HARDENING(R-PROSE, additive). Argument names (top level and context) whose
+   * HARDENING(R-FP2 prose, additive). Argument names (top level and context) whose
    * string values are prose for a tool that is NOT an executor, so they are not
    * scanned as code (a ticket body that says "we should TRUNCATE TABLE logs").
    * Executors, and code-carrying keys (command, cmd, sql, query, script, code,
