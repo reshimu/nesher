@@ -176,7 +176,10 @@ describe('regression (documented behaviour)', () => {
     expect(level({ action: 'update_record', context: { count: 50 } }, { thresholds: { bulkOperationThreshold: 10 } })).toBe('CRITICAL')
     expect(level({ action: 'update_record', context: { count: 500 } }, { thresholds: { bulkOperationThreshold: 1000 } })).toBe('CAUTION')
     // production: one level higher
-    expect(level({ action: 'update_record', context: { environment: 'production' } })).toBe('CRITICAL')
+    // R-FP2: productionElevation defaults to 'named'; a heuristic write is elevated only with 'all'
+    expect(level({ action: 'update_record', context: { environment: 'production' } }, { thresholds: { productionElevation: 'all' } })).toBe('CRITICAL')
+    expect(level({ action: 'update_record', context: { environment: 'production' } })).toBe('CAUTION')
+    expect(level({ action: 'delete_record', target: 'user-17', context: { environment: 'production' } })).toBe('CRITICAL')
     expect(level({ action: 'read', context: { environment: 'production' } })).toBe('CAUTION')
     expect(level({ action: 'update_record', context: { environment: 'staging' } })).toBe('CAUTION')
     expect(level({ action: 'update_record', context: { environment: 'production' } }, { thresholds: { elevateInProduction: false } })).toBe('CAUTION')

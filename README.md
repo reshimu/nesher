@@ -159,10 +159,33 @@ const nesher = new Nesher({
     deleteWithoutCountLevel: 'CAUTION',
     // Pin the environment from operator config instead of trusting
     // the agent's self-reported context.environment.
-    environment: 'production'
+    environment: 'production',
+
+    // --- added by review round 2 (all optional) ---
+    // What production elevation raises. 'named' (default): only verdicts a
+    // pattern or a payload finding named. 'all': every SAFE / CAUTION verdict
+    // (the 0.2.0 behaviour).
+    productionElevation: 'named'
   }
 })
 ```
+
+### Production
+
+With `elevateInProduction` (default `true`) a production action is rated one level
+higher. Since review round 2 the default `productionElevation: 'named'` elevates only a
+verdict that something named: a built-in or custom pattern (`delete_record`,
+`send_message`, `trash_file`) or a payload finding (`pnpm install`, `UPDATE ... WHERE`). A generic
+executor whose payload nothing recognised (`npm test`, `go test ./...`) and a heuristic
+write (`create_issue`, `update_event`) stay CAUTION in production; under `'all'` they were
+CRITICAL, which made a third of ordinary calls in the reviewer's corpus halt in
+production. Calls that are dangerous anywhere are named so they do not depend on
+blanket elevation: writes over system files, git internals or credentials and moves
+to `/dev/null` (`sensitive-path-write`), force-updating a git ref (`ref-force-update`), and
+opening a firewall to `0.0.0.0/0` or making a resource public / shared with anyone
+(`world-exposure`) are CRITICAL in every environment; other ref updates and firewall,
+visibility or sharing changes are named CAUTION. Set `productionElevation: 'all'` to restore
+the 0.2.0 behaviour.
 
 ### Hardening notes
 
@@ -177,8 +200,8 @@ const nesher = new Nesher({
 - **Payloads are inspected.** For generic executors (`execute_sql`, `run_shell`,
   `bash`, `http_request`, ...) every string in `target`, extra arguments and
   `context` is scanned for destructive SQL, shell, CLI and HTTP operations. An
-  executor whose name is not a read is never below CAUTION (and, like any CAUTION
-  action, CRITICAL in production unless its payload is recognised as read-only);
+  executor whose name is not a read is never below CAUTION (in production it stays
+  CAUTION unless its payload is a recognised write, see Production below);
   a destructive payload makes it CRITICAL (`matchedPattern: 'payload-sql-destructive'`
   etc.). Read-named statement tools (`query`, `select`, `fetch`) stay SAFE for a
   read-only payload and are raised by a writing one.

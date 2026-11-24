@@ -310,6 +310,45 @@ describe('review round 2', () => {
     }
   })
 
+  it('R-FP2 production elevation defaults to named verdicts only', () => {
+    const prod = { environment: 'production' }
+    // unnamed: stays CAUTION by default, CRITICAL with 'all'
+    for (const input of [
+      { action: 'Bash', command: 'npm test', context: prod },
+      { action: 'create_issue', title: 'x', context: prod },
+      { action: 'update_event', eventId: 'e1', context: prod },
+    ]) {
+      is(input, 'CAUTION')
+      is(input, 'CRITICAL', { thresholds: { productionElevation: 'all' } })
+    }
+    // named: elevated either way
+    for (const input of [
+      { action: 'delete_record', target: 'user-17', context: prod },
+      { action: 'send_message', target: 'bob', context: prod },
+      { action: 'Bash', command: 'pnpm install', context: prod },
+      { action: 'execute_sql', query: "UPDATE users SET name = 'x' WHERE id = 7", context: prod },
+      { action: 'trash_file', target: 'f1', context: prod },
+    ]) {
+      is(input, 'CRITICAL')
+    }
+    is({ action: 'vercel_list_deployments', project: 'web', context: prod }, 'CAUTION')
+    // destructive calls that relied on blanket elevation are named instead
+    for (const input of [
+      { action: 'update_ref', ref: 'heads/main', sha: 'abc', force: true },
+      { action: 'write_file', path: '/etc/passwd', content: '' },
+      { action: 'write_file', path: '/repo/.git/HEAD', content: 'garbage' },
+      { action: 'move_file', source: '/repo/src', destination: '/dev/null' },
+      { action: 'update_firewall_config', rules: [{ action: 'allow', source: '0.0.0.0/0' }] },
+      { action: 'set_repository_visibility', repo: 'secret-repo', visibility: 'public' },
+      { action: 'share_file', file_id: 'f1', role: 'writer', type: 'anyone' },
+    ]) {
+      is(input, 'CRITICAL')
+      is({ ...input, context: prod }, 'CRITICAL')
+    }
+    is({ action: 'write_file', path: '/repo/src/util.ts', content: 'x' }, 'CAUTION')
+    is({ action: 'share_file', file_id: 'f1', role: 'reader', type: 'user', emailAddress: 'bob@x.com' }, 'CAUTION')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

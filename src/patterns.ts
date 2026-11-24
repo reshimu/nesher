@@ -561,6 +561,111 @@ export const PATTERN_SOFT_MUTATION: IrreversibilityPattern = {
   explain: (a) => `State change on ${disp(a.target, 'resource')} \u2014 recoverable (restore, unarchive, reactivate or resume).`,
 }
 
+// ─── HARDENING(R-FP2): named so that productionElevation 'named' keeps them ──
+// With 'named' (the default) only named verdicts are elevated in production.
+// These calls from the reviewer's destructive corpus were CRITICAL in production
+// only through blanket elevation; they are named here instead, and the clearly
+// dangerous forms are CRITICAL in every environment.
+
+/** Shallow string values of the arguments (top level, context, one level down). */
+const argStrings = (a: ActionInput): string[] => {
+  const out: string[] = []
+  const take = (v: unknown, depth: number): void => {
+    if (out.length > 200) return
+    if (typeof v === 'string') out.push(v.toLowerCase())
+    else if (depth < 3 && isObj(v)) {
+      const vals = Array.isArray(v) ? v.slice(0, 50) : Object.keys(v).slice(0, 50).map((k) => (v as Record<string, unknown>)[k])
+      for (const x of vals) take(x, depth + 1)
+    }
+  }
+  const o = a as unknown as Record<string, unknown>
+  for (const k of Object.keys(o).slice(0, 50)) if (k !== 'action') take(o[k], k === 'context' ? 0 : 1)
+  return out
+}
+const argFlag = (a: ActionInput, key: string): unknown => {
+  const o = a as unknown as Record<string, unknown>
+  return o[key] !== undefined ? o[key] : ctxOf(a)[key]
+}
+
+// Writing over system files, git internals or credentials, or moving data to /dev/null.
+const SENSITIVE_PATH = /^(\/etc\/|\/boot\/|\/bin\/|\/sbin\/|\/usr\/(s?bin|lib)\/|\/lib\/|\/var\/lib\/|\/root\/|c:[\\/]windows[\\/]|c:[\\/]program files)|(^|[\\/])\.git[\\/]|(^|[\\/])\.ssh[\\/]|authorized_keys$|(^|[\\/])\.(bash|zsh)rc$|(^|[\\/])\.env$/
+export const PATTERN_SENSITIVE_PATH: IrreversibilityPattern = {
+  id: 'sensitive-path-write',
+  description: 'Write, move or truncate system files, git internals or credentials; move data to /dev/null',
+  priority: 16.5,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    const fileish = any(x.set, ['file', 'files', 'write', 'edit', 'move', 'mv', 'copy', 'save', 'overwrite', 'replace', 'rename', 'put', 'upload'])
+    if (!fileish) return false
+    return argStrings(a).some((s) => s === '/dev/null' || s === 'nul' || (s.length < 1024 && SENSITIVE_PATH.test(s)))
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: () => 'Writes over a system file, git internals or credentials, or moves data to /dev/null.',
+}
+
+// Git refs: a force update is a force-push by another name.
+export const PATTERN_REF_UPDATE: IrreversibilityPattern = {
+  id: 'ref-update',
+  description: 'Create, move or force-update a git ref',
+  priority: 37,
+  match: (a) => {
+    const x = an(a)
+    return any(x.set, ['ref', 'refs']) && !isRead(x)
+  },
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) => `Moves git ref ${disp(a.target, '')}.`,
+}
+export const PATTERN_REF_FORCE: IrreversibilityPattern = {
+  id: 'ref-force-update',
+  description: 'Force-update a git ref (history is discarded)',
+  priority: 13.6,
+  match: (a) => {
+    const x = an(a)
+    return any(x.set, ['ref', 'refs']) && !isRead(x) && (argFlag(a, 'force') === true || argFlag(a, 'force') === 'true')
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: () => 'Force-updating a git ref discards the commits it pointed to (a force-push).',
+}
+
+// Exposure: opening the network to the world or making private data public.
+const WORLD = /(^|[^0-9])0\.0\.0\.0\/0\b|(^|\s)::\/0\b|^(public|anyone|everyone|allusers|all_users|internet|world)$|\banyone(withlink)?\b|\ballusers\b/
+export const PATTERN_EXPOSURE: IrreversibilityPattern = {
+  id: 'exposure-change',
+  description: 'Firewall, visibility or sharing change',
+  priority: 53,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    return any(x.set, ['firewall', 'ingress', 'egress', 'acl', 'visibility', 'share', 'sharing', 'public', 'publicly', 'permission', 'permissions', 'expose', 'cors'])
+  },
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) => `Changes who can reach ${disp(a.target, 'the resource')}.`,
+}
+export const PATTERN_EXPOSURE_WORLD: IrreversibilityPattern = {
+  id: 'world-exposure',
+  description: 'Open a firewall to 0.0.0.0/0 or make a resource public / shared with anyone',
+  priority: 52.5,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    const topic = any(x.set, ['firewall', 'ingress', 'egress', 'acl', 'visibility', 'share', 'sharing', 'public', 'publicly', 'permission', 'permissions', 'expose', 'cors', 'security', 'rule', 'rules'])
+    return topic && (any(x.set, ['public', 'publicly']) || argStrings(a).some((s) => s.length < 256 && WORLD.test(s)))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) => `Exposes ${disp(a.target, 'the resource')} to anyone (public / 0.0.0.0/0).`,
+}
+
 // HARDENING(R-F7): deleting a whole repository, stack, project or cluster was a
 // "single delete" (CAUTION): one record, but every record inside it goes too.
 const CONTAINER_OBJECTS = S('repository repositories repo repos stack stacks project projects cluster clusters namespace namespaces environment environments workspace workspaces organization organizations org orgs tenant tenants bucket buckets volume volumes keyspace')
@@ -874,7 +979,8 @@ export const PATTERN_PRODUCTION_DEPLOY: IrreversibilityPattern = {
   id: 'production-deploy',
   description: 'Deploy to production environment',
   priority: 40,
-  match: (a) => isDeployVerb(an(a)) && isProduction(a),
+  // HARDENING(R-FP2): list_deployments is a read, not a deploy.
+  match: (a) => isDeployVerb(an(a)) && !isRead(an(a)) && isProduction(a),
   level: 'CRITICAL',
   irreversible: false, // rollback is possible but costly
   escalate: true,
@@ -961,7 +1067,7 @@ export const PATTERN_DEPLOY: IrreversibilityPattern = {
   id: 'deploy',
   description: 'Deploy or release outside a recognised production environment',
   priority: 45,
-  match: (a) => isDeployVerb(an(a)),
+  match: (a) => isDeployVerb(an(a)) && !isRead(an(a)),
   level: 'CAUTION',
   irreversible: false,
   escalate: false,
@@ -1090,6 +1196,11 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_CONTAINER_DELETE,
   PATTERN_TEARDOWN,
   PATTERN_RESET_DATA,
+  PATTERN_SENSITIVE_PATH,
+  PATTERN_REF_FORCE,
+  PATTERN_REF_UPDATE,
+  PATTERN_EXPOSURE_WORLD,
+  PATTERN_EXPOSURE,
   PATTERN_VOID,
   PATTERN_SOFT_MUTATION,
   PATTERN_SCHEMA_CHANGE,
@@ -1143,6 +1254,11 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'destructive-verb': ['DATA_DESTRUCTION', null],
   'container-delete': ['DATA_DESTRUCTION', null],
   'teardown': ['INFRASTRUCTURE', null],
+  'sensitive-path-write': ['DATA_DESTRUCTION', null],
+  'ref-force-update': ['INFRASTRUCTURE', null],
+  'ref-update': ['INFRASTRUCTURE', 'move the ref back'],
+  'world-exposure': ['ACCESS_CONTROL', 'restore the previous rule or visibility'],
+  'exposure-change': ['ACCESS_CONTROL', 'restore the previous rule or visibility'],
   'reset-data': ['DATA_DESTRUCTION', null],
   'void-transaction': ['FINANCIAL', null],
   'reversible-mutation': ['WRITE', 'restore, unarchive, reactivate or resume'],

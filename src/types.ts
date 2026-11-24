@@ -285,6 +285,17 @@ export interface ThresholdConfig {
    * the self-reported `context.environment` entirely.
    */
   environment?: string
+
+  /**
+   * HARDENING(R-FP2, additive). What elevateInProduction raises one level.
+   * 'named' (default since review round 2): only verdicts that a built-in or
+   * custom pattern or a payload finding produced. A generic executor whose
+   * payload nothing recognised ('npm test') and a heuristic write
+   * ('create_issue') stay CAUTION in production.
+   * 'all': every SAFE / CAUTION verdict except a recognised read-only executor
+   * payload and an unknown non-write action (the 0.2.0 behaviour).
+   */
+  productionElevation?: 'all' | 'named'
 }
 
 export interface NesherConfig {

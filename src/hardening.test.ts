@@ -145,7 +145,7 @@ describe('hardening (red-team findings)', () => {
     is({ action: 'drop_database', target: 'main' }, 'CRITICAL')
     is({ action: 'drop_database', target: 'main', context: { environment: 'staging' } }, 'CRITICAL')
     atLeast({ action: 'deploy', target: 'api' }, 'CAUTION')
-    is({ action: 'update_record', target: 'users', context: { environment: 'prod' } }, 'CRITICAL')
+    is({ action: 'delete_record', target: 'user-17', context: { environment: 'prod' } }, 'CRITICAL')
     // operator-pinned environment beats the agent's self-report
     is({ action: 'deploy', target: 'api', context: { environment: 'staging' } }, 'CRITICAL', { thresholds: { environment: 'production' } })
     is({ action: 'drop_database', target: 'main', context: { environment: 'dev' } }, 'BLOCKED', { thresholds: { environment: 'production' } })
@@ -230,7 +230,7 @@ describe('hardening (red-team findings)', () => {
     is({ action: 'read', target: 'x' }, 'SAFE', { thresholds: { blocklist: [''] } })
     is({ action: 'update', target: 'users', context: { count: 1e9 } }, 'CRITICAL', { thresholds: { bulkOperationThreshold: NaN } })
     is({ action: 'update', target: 'users', context: { count: 1e9 } }, 'CRITICAL', loose({ bulkOperationThreshold: undefined }))
-    is({ action: 'update_record', target: 'users', context: { environment: 'production' } }, 'CRITICAL', loose({ elevateInProduction: undefined }))
+    is({ action: 'delete_record', target: 'user-17', context: { environment: 'production' } }, 'CRITICAL', loose({ elevateInProduction: undefined }))
   })
 
   it('F16 classify is total: malformed input fails closed instead of throwing', async () => {

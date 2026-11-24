@@ -67,6 +67,7 @@ interface ResolvedThresholds {
   unknownActionLevel: RiskLevel
   deleteWithoutCountLevel: RiskLevel
   environment: string | undefined
+  productionElevation: 'all' | 'named'
 }
 
 const DEFAULT_THRESHOLDS: ResolvedThresholds = {
@@ -81,6 +82,9 @@ const DEFAULT_THRESHOLDS: ResolvedThresholds = {
   deleteWithoutCountLevel: 'CAUTION',
   // HARDENING(F08): operator-pinned environment; overrides context.environment.
   environment: undefined,
+  // HARDENING(R-FP2): owner decision - elevate only what a built-in pattern or a
+  // payload finding named. 'all' is the 0.2.0 behaviour.
+  productionElevation: 'named',
 }
 
 // HARDENING(F15): thresholds are validated instead of spread blindly -
@@ -106,6 +110,7 @@ const resolveThresholds = (t: unknown): ResolvedThresholds => {
       ? o.deleteWithoutCountLevel
       : DEFAULT_THRESHOLDS.deleteWithoutCountLevel,
     environment: typeof o.environment === 'string' && o.environment.trim() !== '' ? o.environment : undefined,
+    productionElevation: o.productionElevation === 'all' ? 'all' : 'named',
   }
 }
 
@@ -489,8 +494,16 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // An unknown, non-write action already lifted to the floor is not lifted a
   // second time for production: it lands on CAUTION there exactly as in 0.1.0
   // instead of halting every unrecognised tool.
+  // HARDENING(R-FP2): with productionElevation 'named' (default) only a verdict
+  // that something named - a built-in or custom pattern, or a payload finding -
+  // is elevated. A generic executor whose payload nothing recognised (npm test,
+  // go test ./...) and a heuristic write (create_issue, update_event) stay CAUTION
+  // in production, where 'all' made a quarter of ordinary calls CRITICAL.
+  const unnamed = patternId === null || patternId === 'generic-executor'
   const skipProdElevation =
-    (patternId === 'generic-executor' && readOnlyPayload) || (unknownFloorApplied && patternId === null)
+    (patternId === 'generic-executor' && readOnlyPayload) ||
+    (unknownFloorApplied && patternId === null) ||
+    (thresholds.productionElevation === 'named' && unnamed)
   if (
     thresholds.elevateInProduction &&
     x.production &&
