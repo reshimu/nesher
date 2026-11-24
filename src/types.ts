@@ -67,6 +67,11 @@ export interface ActionContext {
 
   /**
    * Free-form additional context for custom pattern matching.
+   *
+   * HARDENING: `recipient_count`, `recipients`, `to`/`cc`/`bcc` and other
+   * `*_count` / `ids` / `rows` / `records` / `items` fields are read as blast
+   * radius alongside `count`. `reversible` and `dryRun` are caller-asserted and
+   * are ignored unless `thresholds.trustCallerContext` is true.
    */
   [key: string]: unknown
 }
@@ -106,13 +111,45 @@ export interface ClassificationResult {
   /** Human-readable explanation of why this risk level was assigned. */
   explanation: string
 
-  /** ID of the pattern that matched, or null if classified by heuristic. */
+  /**
+   * ID of the pattern that matched, or null if classified by heuristic.
+   * HARDENING: may also be a synthetic id that is not in defaultPatterns:
+   * 'payload-sql-destructive' | 'payload-sql-write' | 'payload-sql-privilege' |
+   * 'payload-schema-change' | 'payload-shell-destructive' | 'payload-shell-write' |
+   * 'payload-http-delete' | 'payload-http-write' | 'payload-uninspectable' |
+   * 'obfuscated-action' | 'invalid-input' | 'pattern-error' | 'blocklist:<entry>'.
+   */
   matchedPattern: string | null
 
-  /** Wall-clock time taken to classify, in milliseconds. */
+  /**
+   * HARDENING (additive): coarse risk category, e.g. 'SCHEMA_CHANGE',
+   * 'DATA_DESTRUCTION', 'FINANCIAL', 'COMMUNICATION', 'INFRASTRUCTURE',
+   * 'ACCESS_CONTROL', 'CODE_EXECUTION', 'EXTERNAL_COMMITMENT', 'WRITE', 'READ',
+   * 'UNKNOWN', 'INVALID_INPUT', 'POLICY_BLOCK', or 'CUSTOM' / a custom
+   * pattern's own `category`.
+   */
+  toolRiskCategory: string
+
+  /**
+   * HARDENING (additive): how the action could be undone, or null when no
+   * rollback path is known. null is the danger signal.
+   */
+  rollbackPath: string | null
+
+  /**
+   * HARDENING (additive): largest count-like figure the caller supplied
+   * (count, recipient_count, recipients.length, ...), or null when none was
+   * given. Caller-reported: an upper bound on honesty, not a measurement.
+   */
+  estimatedBlastRadius: number | null
+
+  /** Wall-clock time taken to classify, in milliseconds. 0 when `deterministic` is set. */
   durationMs: number
 
-  /** ISO 8601 timestamp of classification. */
+  /**
+   * ISO 8601 timestamp of classification. With `deterministic: true` this is
+   * the caller-supplied `timestamp` option, or '' when none was given.
+   */
   timestamp: string
 }
 
@@ -159,10 +196,22 @@ export interface IrreversibilityPattern {
   explain?: (action: ActionInput) => string
 
   /**
-   * Lower numbers are evaluated first. Defaults to 100.
-   * Built-in BLOCKED patterns run at priority 0.
+   * Lower numbers are evaluated first. Built-in BLOCKED patterns run at
+   * priority 0 and 1.
+   * HARDENING: a custom pattern given to `new Nesher()` without a priority now
+   * defaults to 1.5 (after the hard blocks, before every other built-in)
+   * instead of 100, where the built-in read pattern at 90 shadowed it.
    */
   priority?: number
+
+  /** HARDENING (additive): plain-string explanation, used when `explain` is absent. */
+  explanation?: string
+
+  /** HARDENING (additive): value for result.toolRiskCategory. Default 'CUSTOM'. */
+  category?: string
+
+  /** HARDENING (additive): value for result.rollbackPath. Default null. */
+  rollbackPath?: string | null
 }
 
 // ─── Configuration ────────────────────────────────────────────────────────────
@@ -183,8 +232,36 @@ export interface ThresholdConfig {
   /**
    * Action strings that are hard-blocked regardless of context.
    * These are matched case-insensitively as substrings of action.action.
+   * HARDENING: also matched ignoring separators and camelCase ('drop_database'
+   * blocks dropDatabase / drop-database / "DROP DATABASE") and against the
+   * payload of generic executors. Empty entries are ignored.
    */
   blocklist?: string[]
+
+  /**
+   * HARDENING (additive). When true, caller-asserted `context.dryRun` and
+   * `context.reversible` may lower a level as they did in 0.1.0.
+   * Default: false - the caller is the agent being judged.
+   */
+  trustCallerContext?: boolean
+
+  /**
+   * HARDENING (additive). Level for an action no pattern recognises.
+   * Default: 'CAUTION' (0.1.0 behaviour was 'SAFE').
+   */
+  unknownActionLevel?: RiskLevel
+
+  /**
+   * HARDENING (additive). Level for a delete that supplies no count at all.
+   * Default: 'CAUTION' (unchanged). Set 'CRITICAL' to make "how many?" mandatory.
+   */
+  deleteWithoutCountLevel?: RiskLevel
+
+  /**
+   * HARDENING (additive). Operator-pinned environment. When set it replaces
+   * the self-reported `context.environment` entirely.
+   */
+  environment?: string
 }
 
 export interface NesherConfig {
@@ -203,12 +280,19 @@ export interface NesherConfig {
   /** Threshold configuration. */
   thresholds?: ThresholdConfig
 
+  /**
+   * HARDENING (additive). When true, results carry durationMs 0 and an empty
+   * timestamp so identical inputs produce byte-identical results.
+   */
+  deterministic?: boolean
+
   /** Called for every SAFE classification. */
   onSafe?: (result: ClassificationResult) => void | Promise<void>
 
   /**
    * Called for every CAUTION classification.
    * Return true to allow execution, false to block.
+   * HARDENING: only a literal `true` allows; any other value blocks.
    * Default: allow.
    */
   onCaution?: (result: ClassificationResult) => boolean | Promise<boolean>
@@ -216,6 +300,7 @@ export interface NesherConfig {
   /**
    * Called for every CRITICAL classification.
    * Return true to allow execution, false to block.
+   * HARDENING: only a literal `true` allows; any other value blocks.
    * Default: block.
    */
   onCritical?: (result: ClassificationResult) => boolean | Promise<boolean>

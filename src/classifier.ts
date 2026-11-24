@@ -15,7 +15,25 @@ import type {
   RiskLevel,
   ThresholdConfig,
 } from './types.js'
-import { defaultPatterns } from './patterns.js'
+import {
+  ANALYSIS,
+  BUILTIN,
+  MAX_ACTION_LEN,
+  PATTERN_META,
+  SCANNED_READ_TOKENS,
+  WRITE_VERBS,
+  analyze,
+  any,
+  ctxOf,
+  defaultPatterns,
+  disp,
+  envIsProduction,
+  isObj,
+  normText,
+  tokenize,
+} from './patterns.js'
+import { scanPayload } from './payload.js'
+import type { ActionSnapshot, PayloadScan } from './payload.js'
 
 // ─── Risk Level Ordering ──────────────────────────────────────────────────────
 
@@ -25,6 +43,9 @@ const LEVEL_ORDER: Record<RiskLevel, number> = {
   CRITICAL: 2,
   BLOCKED: 3,
 }
+
+const isLevel = (l: unknown): l is RiskLevel =>
+  l === 'SAFE' || l === 'CAUTION' || l === 'CRITICAL' || l === 'BLOCKED'
 
 const elevateLevel = (level: RiskLevel): RiskLevel => {
   switch (level) {
@@ -37,10 +58,63 @@ const elevateLevel = (level: RiskLevel): RiskLevel => {
 
 // ─── Default Thresholds ───────────────────────────────────────────────────────
 
-const DEFAULT_THRESHOLDS: Required<ThresholdConfig> = {
+interface ResolvedThresholds {
+  bulkOperationThreshold: number
+  elevateInProduction: boolean
+  blocklist: string[]
+  trustCallerContext: boolean
+  unknownActionLevel: RiskLevel
+  deleteWithoutCountLevel: RiskLevel
+  environment: string | undefined
+}
+
+const DEFAULT_THRESHOLDS: ResolvedThresholds = {
   bulkOperationThreshold: 100,
   elevateInProduction: true,
   blocklist: [],
+  // HARDENING(F07): dryRun / reversible come from the agent being judged.
+  trustCallerContext: false,
+  // HARDENING(F03): an action nothing recognises is no longer waved through.
+  unknownActionLevel: 'CAUTION',
+  // HARDENING(F10): opt-in stricter handling of deletes that give no count.
+  deleteWithoutCountLevel: 'CAUTION',
+  // HARDENING(F08): operator-pinned environment; overrides context.environment.
+  environment: undefined,
+}
+
+// HARDENING(F15): thresholds are validated instead of spread blindly -
+// {blocklist: undefined} threw, {blocklist: ['']} blocked everything,
+// {bulkOperationThreshold: NaN} and {elevateInProduction: undefined} silently
+// switched the protection off.
+const resolveThresholds = (t: unknown): ResolvedThresholds => {
+  const o: Record<string, unknown> = isObj(t) ? t : {}
+  const n = o.bulkOperationThreshold
+  return {
+    bulkOperationThreshold:
+      typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : DEFAULT_THRESHOLDS.bulkOperationThreshold,
+    elevateInProduction: o.elevateInProduction !== false,
+    blocklist: Array.isArray(o.blocklist)
+      ? o.blocklist
+          .filter((b): b is string | number => typeof b === 'string' || typeof b === 'number')
+          .map(String)
+          .filter((b) => b.trim() !== '')
+      : [],
+    trustCallerContext: o.trustCallerContext === true,
+    unknownActionLevel: isLevel(o.unknownActionLevel) ? o.unknownActionLevel : DEFAULT_THRESHOLDS.unknownActionLevel,
+    deleteWithoutCountLevel: isLevel(o.deleteWithoutCountLevel)
+      ? o.deleteWithoutCountLevel
+      : DEFAULT_THRESHOLDS.deleteWithoutCountLevel,
+    environment: typeof o.environment === 'string' && o.environment.trim() !== '' ? o.environment : undefined,
+  }
+}
+
+const errText = (err: unknown): string => {
+  try {
+    const e = err as { message?: unknown } | null | undefined
+    return disp(String(e && e.message !== undefined ? e.message : e), 'unknown error')
+  } catch {
+    return 'unknown error'
+  }
 }
 
 // ─── Classifier ───────────────────────────────────────────────────────────────
@@ -48,13 +122,23 @@ const DEFAULT_THRESHOLDS: Required<ThresholdConfig> = {
 export interface ClassifyOptions {
   patterns?: IrreversibilityPattern[]
   thresholds?: ThresholdConfig
+  /**
+   * HARDENING (additive). Neutralise the wall-clock fields (durationMs: 0,
+   * timestamp: `timestamp` option or '') so the result is reproducible.
+   */
+  deterministic?: boolean
+  /** HARDENING (additive). Timestamp to stamp when `deterministic` is true. */
+  timestamp?: string
 }
 
 /**
  * Classify an action by irreversibility risk.
  *
- * Always synchronous. Always returns within 5ms.
- * Zero external dependencies.
+ * Always synchronous. Zero external dependencies.
+ * HARDENING: never throws. Input it cannot inspect (missing or non-string
+ * action, throwing getter, throwing pattern, oversized payload) is returned as
+ * CRITICAL with matchedPattern 'invalid-input' / 'pattern-error' /
+ * 'payload-uninspectable'.
  *
  * @param action - The action to classify
  * @param options - Optional patterns and threshold overrides
@@ -65,41 +149,144 @@ export function classify(
   options: ClassifyOptions = {}
 ): ClassificationResult {
   const start = performance.now()
+  // HARDENING(F16): classify() is total. Anything it cannot inspect - a missing or
+  // non-string action, a throwing getter, a throwing pattern - is CRITICAL with an
+  // explanation, never an exception on the caller's event loop and never SAFE.
+  const opts: ClassifyOptions = isObj(options) ? options : {}
+  try {
+    return classifyInner(action, opts, start)
+  } catch (err) {
+    return failClosed(
+      action,
+      opts,
+      start,
+      `Classifier could not safely inspect this action (${errText(err)}) \u2014 failing closed.`
+    )
+  }
+}
 
-  const patterns = options.patterns ?? defaultPatterns
-  const thresholds: Required<ThresholdConfig> = {
-    ...DEFAULT_THRESHOLDS,
-    ...options.thresholds,
+function failClosed(
+  action: unknown,
+  opts: ClassifyOptions,
+  start: number,
+  explanation: string,
+  patternId = 'invalid-input'
+): ClassificationResult {
+  return buildResult({
+    action,
+    level: 'CRITICAL',
+    irreversible: true,
+    escalate: true,
+    confidence: 1,
+    explanation,
+    matchedPattern: patternId,
+    toolRiskCategory: 'INVALID_INPUT',
+    rollbackPath: null,
+    estimatedBlastRadius: null,
+    start,
+    opts,
+  })
+}
+
+const squash = (text: string): string => tokenize(normText(text).text).join('')
+
+function classifyInner(action: unknown, opts: ClassifyOptions, start: number): ClassificationResult {
+  if (!isObj(action)) {
+    return failClosed(action, opts, start, 'Action must be an object with a string `action` \u2014 failing closed.')
+  }
+  // Read each caller-controlled field exactly once into a private snapshot, so a
+  // getter cannot show one value to the patterns and another to the audit trail.
+  const rawAction = action.action
+  const rawContext = action.context
+  if (typeof rawAction !== 'string' || rawAction.trim() === '') {
+    return failClosed(action, opts, start, 'Action name is missing or not a string \u2014 failing closed.')
+  }
+  if (rawAction.length > MAX_ACTION_LEN) {
+    return failClosed(
+      action,
+      opts,
+      start,
+      `Action name is ${rawAction.length} characters long \u2014 not a tool name; failing closed.`
+    )
   }
 
+  const thresholds = resolveThresholds(opts.thresholds)
+  const patterns: IrreversibilityPattern[] = Array.isArray(opts.patterns) ? opts.patterns : defaultPatterns
+  const context = isObj(rawContext) && !Array.isArray(rawContext) ? { ...rawContext } : undefined
+  const snap: ActionSnapshot = { ...action, action: rawAction, target: action.target, context }
+  if (thresholds.environment !== undefined) snap.context = { ...context, environment: thresholds.environment }
+  // Patterns are typed against ActionInput; the snapshot is a shallow copy of
+  // the caller's object with `action` known to be a string.
+  const snapInput = snap as unknown as ActionInput
+
+  const x = analyze(snap)
+  x.trust = thresholds.trustCallerContext
+  if (thresholds.environment !== undefined) x.production = envIsProduction(thresholds.environment)
+  ANALYSIS.set(snap, x)
+  const ctx = ctxOf(snap)
+  let payload: PayloadScan | undefined
+  const getPayload = (): PayloadScan => payload ?? (payload = scanPayload(snap, x.executor))
+  const blastRadius = x.blast.n
+
   // ── 1. Blocklist check ────────────────────────────────────────────────────
+  // HARDENING(F17): the blocklist compares separator- and case-insensitive forms,
+  // so 'drop_database' also blocks dropDatabase / drop-database / "DROP DATABASE",
+  // and it is checked against an executor's payload as well as its name.
   if (thresholds.blocklist.length > 0) {
-    const actionLower = action.action.toLowerCase()
     for (const blocked of thresholds.blocklist) {
-      if (actionLower.includes(blocked.toLowerCase())) {
+      const needle = squash(blocked)
+      const plain = normText(blocked).text.toLowerCase()
+      let where: 'action' | 'payload' | null =
+        x.text.includes(plain) || (needle !== '' && x.squashed.includes(needle)) ? 'action' : null
+      if (!where && needle !== '' && x.executor) {
+        for (const t of getPayload().texts) {
+          if (squash(t).includes(needle)) {
+            where = 'payload'
+            break
+          }
+        }
+      }
+      if (where) {
         return buildResult({
           action,
           level: 'BLOCKED',
           irreversible: true,
           escalate: true,
           confidence: 1,
-          explanation: `Action '${action.action}' matches blocklist entry '${blocked}'.`,
+          explanation: `Action '${disp(rawAction, '?')}' matches blocklist entry '${blocked}'${where === 'payload' ? ' (in its payload)' : ''}.`,
           matchedPattern: `blocklist:${blocked}`,
+          toolRiskCategory: 'POLICY_BLOCK',
+          rollbackPath: null,
+          estimatedBlastRadius: blastRadius,
           start,
+          opts,
         })
       }
     }
   }
 
-  // ── 2. Dry-run short-circuit ──────────────────────────────────────────────
-  // In dry-run mode, CRITICAL → CAUTION, BLOCKED stays BLOCKED
-  const isDryRun = action.context?.dryRun === true
+  // ── 2. Dry-run flag (honoured only when trusted, see step 6) ──────────────
+  const isDryRun = ctx.dryRun === true
 
   // ── 3. Pattern matching ───────────────────────────────────────────────────
   let matchedPattern: IrreversibilityPattern | null = null
 
   for (const pattern of patterns) {
-    if (pattern.match(action)) {
+    let hit: boolean
+    try {
+      hit = pattern.match(snapInput) === true
+    } catch (err) {
+      // HARDENING(F16): a pattern that throws may be the one that would have blocked.
+      const pid: unknown = isObj(pattern) ? pattern.id : ''
+      return failClosed(
+        action,
+        opts,
+        start,
+        `Pattern '${disp(pid, '?')}' threw while matching (${errText(err)}) \u2014 failing closed.`,
+        'pattern-error'
+      )
+    }
+    if (hit) {
       matchedPattern = pattern
       break
     }
@@ -112,50 +299,154 @@ export function classify(
   let confidence: number
   let explanation: string
   let patternId: string | null
+  let category: string
+  let rollbackPath: string | null
+  let heuristicUnknown = false
 
   if (matchedPattern) {
-    level = matchedPattern.level
-    irreversible = matchedPattern.irreversible
-    escalate = matchedPattern.escalate ?? (level === 'CRITICAL' || level === 'BLOCKED')
+    // HARDENING(F16): a pattern with a level outside the enum ('critical') used to
+    // flow through as-is and make intercept() return undefined.
+    level = isLevel(matchedPattern.level) ? matchedPattern.level : 'CRITICAL'
+    irreversible = matchedPattern.irreversible === true || !isLevel(matchedPattern.level)
+    escalate =
+      typeof matchedPattern.escalate === 'boolean'
+        ? matchedPattern.escalate
+        : level === 'CRITICAL' || level === 'BLOCKED'
     confidence = 0.95
-    explanation = matchedPattern.explain
-      ? matchedPattern.explain(action)
-      : `Matched pattern '${matchedPattern.id}'.`
-    patternId = matchedPattern.id
+    patternId = String(matchedPattern.id)
+    try {
+      // `explanation` (a plain string) is what the README's custom-pattern example uses.
+      explanation = matchedPattern.explain
+        ? String(matchedPattern.explain(snapInput))
+        : typeof matchedPattern.explanation === 'string'
+          ? matchedPattern.explanation
+          : `Matched pattern '${patternId}'.`
+    } catch {
+      explanation = `Matched pattern '${patternId}'.`
+    }
+    const meta = BUILTIN.has(matchedPattern) ? PATTERN_META[patternId] : undefined
+    category = typeof matchedPattern.category === 'string' ? matchedPattern.category : meta ? meta[0] : 'CUSTOM'
+    rollbackPath =
+      typeof matchedPattern.rollbackPath === 'string' ? matchedPattern.rollbackPath : meta ? meta[1] : null
   } else {
     // Heuristic: unrecognized write-like verbs → CAUTION
-    const lowerAction = action.action.toLowerCase()
-    const isWriteLike = /^(create|insert|add|update|modify|edit|patch|set|put|upsert|write|save|store)/.test(lowerAction)
+    const isWriteLike =
+      /^(create|insert|add|update|modify|edit|patch|set|put|upsert|write|save|store)/.test(x.text) ||
+      x.tokens.some((t) => WRITE_VERBS.has(t))
 
     level = isWriteLike ? 'CAUTION' : 'SAFE'
+    heuristicUnknown = !isWriteLike
     irreversible = false
     escalate = false
     confidence = 0.4
     explanation = isWriteLike
-      ? `Unrecognized write-like action '${action.action}' — treated as CAUTION by heuristic.`
-      : `Unrecognized action '${action.action}' — treated as SAFE by heuristic.`
+      ? `Unrecognized write-like action '${disp(rawAction, '?')}' \u2014 treated as CAUTION by heuristic.`
+      : `Unrecognized action '${disp(rawAction, '?')}' \u2014 no built-in pattern matched.`
     patternId = null
+    category = isWriteLike ? 'WRITE' : 'UNKNOWN'
+    rollbackPath = null
   }
 
-  // ── 5. Context modifiers ──────────────────────────────────────────────────
+  // ── 5. Payload inspection ─────────────────────────────────────────────────
+  // HARDENING(F01,F02,F12): inspect the payload. Executors get the full scan of
+  // every string; other non-read actions get the strict scan of target and
+  // code-carrying arguments; plain reads are not scanned (search_code 'rm -rf' is
+  // a search) unless the read is itself a statement carrier (query / select / fetch).
+  // An operator's own pattern is the operator's decision and is not second-guessed.
+  let readOnlyPayload = false
+  const builtin = matchedPattern === null || BUILTIN.has(matchedPattern)
+  if (builtin && (patternId !== 'read' || any(x.set, SCANNED_READ_TOKENS))) {
+    const p = getPayload()
+    if (p.truncated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
+      level = 'CRITICAL'
+      escalate = true
+      irreversible = true
+      patternId = 'payload-uninspectable'
+      category = 'CODE_EXECUTION'
+      rollbackPath = null
+      explanation += ' Payload is too large or too deeply nested to inspect \u2014 failing closed.'
+    }
+    if (p.hit) {
+      const [rank, id, why, dropDb] = p.hit
+      if (dropDb && x.production) {
+        level = 'BLOCKED'
+        patternId = 'drop-production-db'
+        category = 'DATA_DESTRUCTION'
+        explanation = `Dropping a production database (${why}) is hard-blocked.`
+        irreversible = true
+        escalate = true
+        confidence = 0.9
+        rollbackPath = null
+      } else {
+        const payloadLevel: RiskLevel = rank === 2 ? 'CRITICAL' : 'CAUTION'
+        const sameLevelButVaguer =
+          LEVEL_ORDER[payloadLevel] === LEVEL_ORDER[level] &&
+          (patternId === null || patternId === 'generic-executor')
+        if (LEVEL_ORDER[payloadLevel] > LEVEL_ORDER[level] || sameLevelButVaguer) {
+          level = payloadLevel
+          patternId = id
+          confidence = 0.9
+          irreversible = rank === 2
+          escalate = rank === 2
+          rollbackPath = id === 'payload-schema-change' && rank === 1 ? 'apply the down-migration' : null
+          category =
+            id === 'payload-schema-change'
+              ? 'SCHEMA_CHANGE'
+              : id === 'payload-sql-privilege'
+                ? 'ACCESS_CONTROL'
+                : id === 'payload-sql-destructive'
+                  ? 'DATA_DESTRUCTION'
+                  : id === 'payload-sql-write'
+                    ? 'WRITE'
+                    : 'CODE_EXECUTION'
+          heuristicUnknown = false
+          explanation = `'${disp(rawAction, '?')}' carries a ${rank === 2 ? 'destructive' : 'state-changing'} payload: ${why}.`
+        }
+      }
+    }
+    readOnlyPayload = p.readonly
+    if (patternId === 'generic-executor') {
+      if (p.empty) explanation += ' No payload was supplied to inspect.'
+      else if (readOnlyPayload) explanation += ' Payload recognised as read-only.'
+    }
+  }
+
+  // ── 6. Context modifiers ──────────────────────────────────────────────────
+
+  // HARDENING(F03): floor for actions no pattern recognised (default CAUTION,
+  // was SAFE).
+  let unknownFloorApplied = false
+  if (heuristicUnknown && LEVEL_ORDER[thresholds.unknownActionLevel] > LEVEL_ORDER[level]) {
+    level = thresholds.unknownActionLevel
+    escalate = level === 'CRITICAL' || level === 'BLOCKED'
+    explanation += ` Treated as ${level} (unknownActionLevel).`
+    unknownFloorApplied = true
+  }
 
   // Bulk operation elevation
-  const count = action.context?.count ?? 0
-  if (
-    count > thresholds.bulkOperationThreshold &&
-    (level === 'CAUTION' || level === 'SAFE')
-  ) {
+  const count = x.blast.malformed ? Infinity : (x.blast.n ?? 0)
+  if (count > thresholds.bulkOperationThreshold && (level === 'CAUTION' || level === 'SAFE')) {
     level = elevateLevel(level)
-    explanation += ` Elevated: ${count} records exceeds bulk threshold (${thresholds.bulkOperationThreshold}).`
+    explanation += ` Elevated: ${x.blast.malformed ? 'unverifiable count' : `${count} records`} exceeds bulk threshold (${thresholds.bulkOperationThreshold}).`
     irreversible = true
+    // HARDENING(F18): a CRITICAL produced by elevation used to keep escalate:false.
+    if (level === 'CRITICAL') escalate = true
   }
 
   // Production elevation — max elevation is CRITICAL (never auto-escalate to BLOCKED)
+  // A generic executor whose payload is positively read-only stays at CAUTION in
+  // production (it is still logged) instead of halting every `SELECT 1`.
+  // An unknown, non-write action already lifted to the floor is not lifted a
+  // second time for production: it lands on CAUTION there exactly as in 0.1.0
+  // instead of halting every unrecognised tool.
+  const skipProdElevation =
+    (patternId === 'generic-executor' && readOnlyPayload) || (unknownFloorApplied && patternId === null)
   if (
     thresholds.elevateInProduction &&
-    (action.context?.environment ?? '').toLowerCase() === 'production' &&
+    x.production &&
     level !== 'BLOCKED' &&
-    level !== 'CRITICAL'
+    level !== 'CRITICAL' &&
+    !skipProdElevation
   ) {
     const elevated = elevateLevel(level)
     if (LEVEL_ORDER[elevated] > LEVEL_ORDER[level]) {
@@ -165,16 +456,42 @@ export function classify(
     }
   }
 
+  // HARDENING(F10): optional stricter level for a delete that states no count.
+  if (
+    patternId === 'single-delete' &&
+    x.blast.n === null &&
+    LEVEL_ORDER[thresholds.deleteWithoutCountLevel] > LEVEL_ORDER[level]
+  ) {
+    level = thresholds.deleteWithoutCountLevel
+    escalate = level === 'CRITICAL' || level === 'BLOCKED'
+    explanation += ` No record count supplied \u2014 treated as ${level} (deleteWithoutCountLevel).`
+  }
+
+  // HARDENING(F06): a tool name with invisible or mixed-script characters is an
+  // evasion attempt until a human says otherwise.
+  if (x.obfuscated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
+    level = 'CRITICAL'
+    escalate = true
+    patternId = patternId ?? 'obfuscated-action'
+    explanation += ' Action name contains invisible or mixed-script characters (possible evasion) \u2014 escalated.'
+  }
+
   // Dry-run downgrade (never downgrades BLOCKED)
   if (isDryRun && level === 'CRITICAL') {
-    level = 'CAUTION'
-    escalate = false
-    explanation += ' [DRY RUN — downgraded from CRITICAL]'
+    // HARDENING(F07): honoured only when the operator trusts caller context.
+    if (thresholds.trustCallerContext) {
+      level = 'CAUTION'
+      escalate = false
+      explanation += ' [DRY RUN \u2014 downgraded from CRITICAL]'
+    } else {
+      explanation +=
+        ' (Caller asserts dryRun \u2014 not honoured: caller context is untrusted. Set thresholds.trustCallerContext to honour it.)'
+    }
   }
 
   // Reversibility hint
-  if (action.context?.reversible === true && level === 'CRITICAL') {
-    explanation += ' (Caller asserts reversible — verify independently.)'
+  if (ctx.reversible === true && level === 'CRITICAL') {
+    explanation += ' (Caller asserts reversible \u2014 verify independently.)'
   }
 
   return buildResult({
@@ -185,31 +502,52 @@ export function classify(
     confidence,
     explanation,
     matchedPattern: patternId,
+    toolRiskCategory: category,
+    rollbackPath:
+      level === 'SAFE' || rollbackPath !== null ? (rollbackPath ?? 'none required (no state change)') : null,
+    estimatedBlastRadius: blastRadius,
     start,
+    opts,
   })
 }
 
 // ─── Result Builder ───────────────────────────────────────────────────────────
 
 function buildResult(params: {
-  action: ActionInput
+  action: unknown
   level: RiskLevel
   irreversible: boolean
   escalate: boolean
   confidence: number
   explanation: string
   matchedPattern: string | null
+  toolRiskCategory: string
+  rollbackPath: string | null
+  estimatedBlastRadius: number | null
   start: number
+  opts: ClassifyOptions
 }): ClassificationResult {
+  // HARDENING(F19): with `deterministic: true` the two wall-clock fields are
+  // neutralised so identical inputs give byte-identical results.
+  const deterministic = params.opts.deterministic === true
   return {
-    action: params.action,
+    // The caller's own object, by reference (as in 0.1.0), even when malformed.
+    action: params.action as ActionInput,
     level: params.level,
     irreversible: params.irreversible,
     escalate: params.escalate,
     confidence: params.confidence,
     explanation: params.explanation,
     matchedPattern: params.matchedPattern,
-    durationMs: Math.round((performance.now() - params.start) * 100) / 100,
-    timestamp: new Date().toISOString(),
+    // HARDENING(F20): additive fields from the Chayyot reference.
+    toolRiskCategory: params.toolRiskCategory,
+    rollbackPath: params.rollbackPath,
+    estimatedBlastRadius: params.estimatedBlastRadius,
+    durationMs: deterministic ? 0 : Math.round((performance.now() - params.start) * 100) / 100,
+    timestamp: deterministic
+      ? typeof params.opts.timestamp === 'string'
+        ? params.opts.timestamp
+        : ''
+      : new Date().toISOString(),
   }
 }
