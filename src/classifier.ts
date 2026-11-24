@@ -4,7 +4,9 @@
  * classify() is the hot path. It must remain:
  *   - Synchronous
  *   - Zero allocations on the SAFE path
- *   - Sub-5ms in all cases
+ *   - Sub-millisecond on typical inputs and linear in payload size (first call
+ *     in a fresh process ~4 ms). HARDENING(R-S2): was "sub-5ms in all cases",
+ *     which a 1 MB payload never was.
  *   - Free of external dependencies
  */
 
