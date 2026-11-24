@@ -256,6 +256,20 @@ describe('review round 2', () => {
     is({ action: 'remove_project_member', target: 'u1' }, 'CAUTION')
   })
 
+  it('R-F5 mutating verbs that were unknown are named, and so elevated in production', () => {
+    for (const action of ['reset_database', 'void_payment', 'transactions_void', 'void_invoice', 'decommission_cluster', 'teardown_environment', 'tear_down_stack', 'deprovision_tenant', 'gmail_empty_trash', 'empty_recycle_bin', 'reset_branch']) {
+      const r = is({ action, target: 'x' }, 'CRITICAL')
+      expect(r.matchedPattern).not.toBeNull()
+    }
+    for (const action of ['trash_file', 'supabase_pause_project', 'contacts_deactivate', 'notion_archive_database', 'slack_kick_user', 'finalize_invoice', 'reset_filters']) {
+      const r = is({ action, target: 'x' }, 'CAUTION')
+      expect(r.matchedPattern, action).toBe('reversible-mutation')
+      is({ action, target: 'x', context: { environment: 'production' } }, 'CRITICAL')
+    }
+    // still reads
+    is({ action: 'list_archived_items', target: 'x' }, 'SAFE')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

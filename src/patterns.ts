@@ -145,7 +145,7 @@ const NOUNISH = ['post', 'tweet', 'bill', 'charge', 'transfer', 'wire', 'refund'
 export const WRITE_VERBS = S('create insert add update modify edit patch set put upsert write save store append change replace rename move copy upload import sync apply assign enable toggle mark register configure install start open increment decrement schedule queue enqueue attach link mount encrypt decrypt share subscribe')
 // HARDENING(F05): any of these anywhere in the name means it is not a read,
 // whatever read-looking token sits next to it ("get_and_erase", "clear_list").
-const MUTATING = new Set<string>([...WRITE_VERBS, ...S('delete remove destroy drop truncate purge wipe erase kill terminate reset clear flush empty overwrite shred send pay buy sell submit approve sign grant revoke rotate disable close cancel void archive expire ban suspend deactivate activate shutdown reboot restart stop run exec execute eval alter migrate lock unlock forget block withdraw trigger fire invoke rollback restore revert undo commit force unregister unsubscribe uninstall detach unlink unmount launch promote demote escalate elevate impersonate unshare invite notify reply forward accept reject decline confirm book reserve nuke rm del unlist delist blacklist whitelist deselect')])
+const MUTATING = new Set<string>([...WRITE_VERBS, ...S('delete remove destroy drop truncate purge wipe erase kill terminate reset clear flush empty overwrite shred send pay buy sell submit approve sign grant revoke rotate disable close cancel void archive expire ban suspend deactivate activate shutdown reboot restart stop run exec execute eval alter migrate lock unlock forget block withdraw trigger fire invoke rollback restore revert undo commit force unregister unsubscribe uninstall detach unlink unmount launch promote demote escalate elevate impersonate unshare invite notify reply forward accept reject decline confirm book reserve nuke rm del unlist delist blacklist whitelist deselect teardown decommission deprovision trash kick pause finalize finalise reinitialize')])
 // HARDENING(F01): tool names that carry their real payload somewhere else.
 // HARDENING(R-FP1): 'request' (create_pull_request, request_review) and 'code'
 // (get_code_scanning_alert, code_review) are nouns far more often than executors.
@@ -470,6 +470,74 @@ export const PATTERN_FILE_DELETE: IrreversibilityPattern = {
   irreversible: true,
   escalate: true,
   explain: (a) => `Permanent deletion of '${disp(a.target, 'file')}' \u2014 not sent to trash.`,
+}
+
+// ─── HARDENING(R-F5): mutating verbs that were "unknown" ──────────────────────
+// reset_database, void_payment, decommission_cluster, gmail_empty_trash,
+// supabase_pause_project ... matched nothing, so they were CAUTION by the unknown
+// floor and skipped production elevation. Levels chosen:
+//   CRITICAL  teardown / tear down / decommission / deprovision (infrastructure is
+//             destroyed), void (a voided invoice or payment cannot be un-voided),
+//             reset / reinitialize of data (database, table, branch, data, repo,
+//             cluster, environment, index), empty trash / bin / recycle bin / bucket
+//             (the last chance to recover).
+//   CAUTION   trash (recoverable from the trash), archive (unarchive), deactivate
+//             (reactivate), pause / suspend (resume), kick (re-invite), finalize
+//             (a finalized invoice can still be voided), reset of anything else
+//             (filters, settings). Named, so production elevates them.
+const RESET_OBJECTS = S('database databases db dbs table tables branch branches data dataset datasets repo repository cluster environment env index indexes collection collections schema store state volume disk device instance server')
+export const PATTERN_TEARDOWN: IrreversibilityPattern = {
+  id: 'teardown',
+  description: 'Tear down, decommission or deprovision infrastructure',
+  priority: 15.5,
+  match: (a) => {
+    const x = an(a)
+    return any(x.set, ['teardown', 'decommission', 'deprovision', 'decom']) || seq(x.tokens, S('tear'), S('down'))
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Tearing down ${disp(a.target, 'infrastructure')} destroys it and the data it holds.`,
+}
+
+export const PATTERN_VOID: IrreversibilityPattern = {
+  id: 'void-transaction',
+  description: 'Void an invoice, payment or transaction',
+  priority: 33.5,
+  match: (a) => an(a).set.has('void'),
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Voiding ${disp(a.target, 'the transaction')} cannot be undone.`,
+}
+
+export const PATTERN_RESET_DATA: IrreversibilityPattern = {
+  id: 'reset-data',
+  description: 'Reset or reinitialise a database, branch or data store; empty the trash',
+  priority: 15.6,
+  match: (a) => {
+    const x = an(a)
+    return (
+      (any(x.set, ['reset', 'reinitialize', 'reinitialise', 'reinit']) && any(x.set, RESET_OBJECTS)) ||
+      (any(x.set, ['empty', 'emptytrash']) && any(x.set, ['trash', 'bin', 'recycle', 'bucket', 'emptytrash'])) ||
+      x.set.has('emptytrash')
+    )
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Resetting or emptying ${disp(a.target, 'the store')} discards its contents for good.`,
+}
+
+export const PATTERN_SOFT_MUTATION: IrreversibilityPattern = {
+  id: 'reversible-mutation',
+  description: 'Trash, archive, deactivate, pause, kick, finalize or reset (recoverable)',
+  priority: 59,
+  match: (a) => any(an(a).set, ['trash', 'archive', 'deactivate', 'pause', 'suspend', 'kick', 'finalize', 'finalise', 'reset']),
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) => `State change on ${disp(a.target, 'resource')} \u2014 recoverable (restore, unarchive, reactivate or resume).`,
 }
 
 // HARDENING(R-F7): deleting a whole repository, stack, project or cluster was a
@@ -999,6 +1067,10 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_FILE_DELETE,
   PATTERN_PROTECTED_BRANCH,
   PATTERN_CONTAINER_DELETE,
+  PATTERN_TEARDOWN,
+  PATTERN_RESET_DATA,
+  PATTERN_VOID,
+  PATTERN_SOFT_MUTATION,
   PATTERN_SCHEMA_CHANGE,
   // Communications
   PATTERN_MASS_EMAIL,
@@ -1049,6 +1121,10 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'file-delete': ['DATA_DESTRUCTION', null],
   'destructive-verb': ['DATA_DESTRUCTION', null],
   'container-delete': ['DATA_DESTRUCTION', null],
+  'teardown': ['INFRASTRUCTURE', null],
+  'reset-data': ['DATA_DESTRUCTION', null],
+  'void-transaction': ['FINANCIAL', null],
+  'reversible-mutation': ['WRITE', 'restore, unarchive, reactivate or resume'],
   'protected-branch-change': ['DATA_DESTRUCTION', null],
   'single-delete': ['DATA_DESTRUCTION', 'restore from soft-delete or backup'],
   'schema-change': ['SCHEMA_CHANGE', 'apply the down-migration'],

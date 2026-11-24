@@ -338,6 +338,10 @@ NESHER ships with patterns covering the most common irreversibility vectors in a
 - File system removal
 - Erase / overwrite / force-push / hard reset
 - Schema changes (ALTER, migrations)
+- Teardown / decommission / deprovision, reset of a database / branch / data store,
+  emptying the trash or recycle bin (CRITICAL)
+- Trash, archive, deactivate, pause / suspend, kick, finalize and other resets
+  (CAUTION: recoverable, but named, so elevated in production)
 
 **Code Execution**
 - Generic SQL / shell / HTTP executors, classified by their payload
@@ -351,6 +355,7 @@ NESHER ships with patterns covering the most common irreversibility vectors in a
 - Payment charges and transfers
 - Subscription modifications
 - Refund processing
+- Voiding an invoice, payment or transaction (CRITICAL)
 - Signatures and external commitments (submit, approve, book)
 
 **Infrastructure**
