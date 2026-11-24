@@ -142,7 +142,11 @@ const nesher = new Nesher({
     bulkOperationThreshold: 100,
     // Treat production-environment actions as one level higher
     elevateInProduction: true,
-    // Hard-block these action types regardless of context
+    // Hard-block these action types regardless of context. Matched on whole
+    // tokens of the name (separators and case ignored: 'drop_database' also blocks
+    // dropDatabase and "DROP DATABASE"; 'purge' does not block 'purgecss'), and in
+    // executor payloads / code-carrying arguments, where a one-word entry only
+    // counts outside quoted text (echo "do not purge" is not blocked).
     blocklist: ['drop_database', 'delete_all', 'purge'],
 
     // --- added by the hardening release (all optional) ---

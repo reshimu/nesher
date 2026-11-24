@@ -33,6 +33,7 @@ import {
   tokenize,
 } from './patterns.js'
 import { scanPayload, snapshotAction } from './payload.js'
+import { compileBlocklist } from './blocklist.js'
 import type { ActionSnapshot, PayloadScan } from './payload.js'
 
 // ─── Risk Level Ordering ──────────────────────────────────────────────────────
@@ -207,8 +208,6 @@ function failClosed(
   })
 }
 
-const squash = (text: string): string => tokenize(normText(text).text).join('')
-
 function classifyInner(action: unknown, opts: ClassifyOptions, start: number): ClassificationResult {
   if (!isObj(action)) {
     return failClosed(action, opts, start, 'Action must be an object with a string `action` \u2014 failing closed.')
@@ -257,21 +256,20 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // HARDENING(F17): the blocklist compares separator- and case-insensitive forms,
   // so 'drop_database' also blocks dropDatabase / drop-database / "DROP DATABASE",
   // and it is checked against an executor's payload as well as its name.
+  // HARDENING(R-FP4,R-D1): whole-token matching, each text tokenised once (see
+  // blocklist.ts). The payload checked is an executor's whole payload, or for any
+  // other tool the strings under code-carrying keys (command, sql, query, ...).
   if (thresholds.blocklist.length > 0) {
-    for (const blocked of thresholds.blocklist) {
-      const needle = squash(blocked)
-      const plain = normText(blocked).text.toLowerCase()
-      let where: 'action' | 'payload' | null =
-        x.text.includes(plain) || (needle !== '' && x.squashed.includes(needle)) ? 'action' : null
-      if (!where && needle !== '' && x.executor) {
-        for (const t of getPayload().texts) {
-          if (squash(t).includes(needle)) {
-            where = 'payload'
-            break
-          }
-        }
-      }
-      if (where) {
+    const bl = compileBlocklist(thresholds.blocklist)
+    let blocked = bl.matchName(x.tokens)
+    let where: 'action' | 'payload' = 'action'
+    if (blocked === null) {
+      const p = getPayload()
+      blocked = bl.matchTexts(x.executor ? p.texts : p.keyed)
+      where = 'payload'
+    }
+    {
+      if (blocked !== null) {
         return buildResult({
           action,
           level: 'BLOCKED',

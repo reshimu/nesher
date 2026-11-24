@@ -239,10 +239,14 @@ export interface ThresholdConfig {
 
   /**
    * Action strings that are hard-blocked regardless of context.
-   * These are matched case-insensitively as substrings of action.action.
-   * HARDENING: also matched ignoring separators and camelCase ('drop_database'
-   * blocks dropDatabase / drop-database / "DROP DATABASE") and against the
-   * payload of generic executors. Empty entries are ignored.
+   * HARDENING(R-FP4): matched case-insensitively on whole tokens of
+   * action.action (no longer as raw substrings: 'rm' does not block confirm_order,
+   * 'purge' does not block purgecss), ignoring separators and camelCase
+   * ('drop_database' blocks dropDatabase / drop-database / "DROP DATABASE" /
+   * dropdatabase). Also matched against the payload of generic executors and
+   * against strings under code-carrying keys (command, sql, query, ...) of any
+   * tool; there a single-word entry only counts outside quoted text or as the
+   * first word of a quoted string. Empty entries are ignored.
    */
   blocklist?: string[]
 

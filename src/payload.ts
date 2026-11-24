@@ -28,6 +28,8 @@ export interface PayloadScan {
   empty: boolean
   readonly: boolean
   texts: string[]
+  /** HARDENING(R-FP4): strings under a code-carrying key, whatever the tool name. */
+  keyed: string[]
 }
 
 const CODE_KEYS = S('command cmd commands sql query statement statements script code shell exec args argv arguments input payload params parameters cmdline commandline')
@@ -158,6 +160,8 @@ interface CollectState {
   chars: number
   nodes: number
   truncated: boolean
+  /** Strings under a code-carrying key (command, sql, query, ...) anywhere. */
+  keyed: string[]
 }
 
 // Collect string values. `code` = target + every extra top-level argument +
@@ -165,8 +169,8 @@ interface CollectState {
 // string. Bounded in depth, node count and size; exceeding a bound is reported
 // (and fails closed in classify) rather than silently truncating.
 const collectPayload = (snap: ActionSnapshot): CollectState => {
-  const state: CollectState = { code: [], all: [], chars: 0, nodes: 0, truncated: false }
-  const walk = (value: unknown, isCode: boolean, depth: number, key: string | undefined): void => {
+  const state: CollectState = { code: [], all: [], chars: 0, nodes: 0, truncated: false, keyed: [] }
+  const walk = (value: unknown, isCode: boolean, depth: number, key: string | undefined, keyed = false): void => {
     if (state.truncated) return
     if (++state.nodes > MAX_PAYLOAD_NODES || depth > MAX_COPY_DEPTH) {
       state.truncated = true
@@ -182,6 +186,7 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
       const text = key !== undefined && METHOD_KEYS.has(key) ? `@method ${value}` : value
       state.all.push(text)
       if (isCode) state.code.push(text)
+      if (keyed) state.keyed.push(text)
       return
     }
     if (!isObj(value)) return
@@ -189,17 +194,19 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
       // HARDENING(R-D2): the snapshot keeps a long array's length but only copies a
       // prefix; never iterate the holes.
       const n = Math.min(value.length, MAX_ARRAY_COPY)
-      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, depth + 1, key)
+      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, depth + 1, key, keyed)
       return
     }
     for (const k of Object.keys(value)) {
       const lower = k.toLowerCase()
-      walk(value[k], isCode || CODE_KEYS.has(lower) || METHOD_KEYS.has(lower), depth + 1, lower)
+      const ck = CODE_KEYS.has(lower)
+      walk(value[k], isCode || ck || METHOD_KEYS.has(lower), depth + 1, lower, keyed || ck)
     }
   }
   for (const k of Object.keys(snap)) {
     if (k === 'action' || k === 'context') continue
-    walk(snap[k], true, 0, k.toLowerCase())
+    const lower = k.toLowerCase()
+    walk(snap[k], true, 0, lower, CODE_KEYS.has(lower))
   }
   // A whole command or statement placed in `action` itself is payload too.
   if (/\s/.test(snap.action)) walk(snap.action, true, 0, 'action')
@@ -207,7 +214,7 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
   for (const k of Object.keys(c)) {
     const lower = k.toLowerCase()
     if (lower === 'environment') continue
-    walk(c[k], CODE_KEYS.has(lower) || METHOD_KEYS.has(lower), 1, lower)
+    walk(c[k], CODE_KEYS.has(lower) || METHOD_KEYS.has(lower), 1, lower, CODE_KEYS.has(lower))
   }
   return state
 }
@@ -429,5 +436,6 @@ export const scanPayload = (snap: ActionSnapshot, loose: boolean): PayloadScan =
     // Every code-carrying string must be positively recognised as read-only.
     readonly: !hit && !p.truncated && codeStrings > 0 && readonlyStrings === codeStrings,
     texts,
+    keyed: p.keyed,
   }
 }

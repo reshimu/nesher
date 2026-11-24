@@ -77,6 +77,32 @@ describe('review round 2', () => {
     expect(performance.now() - t2).toBeLessThan(300)
   })
 
+  it('R-FP4 blocklist entries match whole tokens, not fragments of words', () => {
+    const thresholds = { blocklist: ['rm', 'del', 'purge', 'drop_database'] }
+    is({ action: 'run_shell', target: 'npm run format' }, 'CAUTION', { thresholds })
+    below({ action: 'confirm_order', target: 'x' }, 'BLOCKED', { thresholds })
+    below({ action: 'purgecss_build', target: 'x' }, 'BLOCKED', { thresholds })
+    below({ action: 'run_shell', target: 'echo "do not purge"' }, 'BLOCKED', { thresholds })
+    below({ action: 'run_shell', target: 'git log --grep deleted' }, 'BLOCKED', { thresholds })
+    below({ action: 'run_python', code: 'model.fit(x)' }, 'BLOCKED', { thresholds })
+    // still blocked: whole tokens, separators ignored, quoted commands, payload of a code key
+    for (const action of ['purge_cache', 'dropDatabase', 'drop-database', 'DROP  DATABASE', 'dropdatabase', 'del']) is({ action, target: 'x' }, 'BLOCKED', { thresholds })
+    is({ action: 'run_shell', target: 'rm -rf /tmp/x' }, 'BLOCKED', { thresholds })
+    is({ action: 'run_shell', target: 'sh -c "rm -rf /tmp/x"' }, 'BLOCKED', { thresholds })
+    is({ action: 'run_shell', target: 'psql -c "drop  database x"' }, 'BLOCKED', { thresholds })
+    is({ action: 'run_shell', target: 'mongosh --eval "db.dropDatabase()"' }, 'BLOCKED', { thresholds })
+    is({ action: 'apply_migration', query: 'DROP DATABASE x' }, 'BLOCKED', { thresholds })
+  })
+
+  it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
+    const big = 'a b c '.repeat(170000)
+    const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)
+    run({ action: 'run_shell', target: 'x' }, { thresholds: { blocklist } })
+    const t = performance.now()
+    run({ action: 'run_shell', target: big }, { thresholds: { blocklist } })
+    expect(performance.now() - t).toBeLessThan(300)
+  })
+
   it('R-S1 result.classified is a frozen copy of what was classified; the audit log gets it', async () => {
     let k = 0
     const tricky = { action: 'update_record', get target(): string { return k++ === 0 ? 'DROP TABLE users' : 'harmless' } }
