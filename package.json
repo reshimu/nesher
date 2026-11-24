@@ -1,6 +1,6 @@
 {
   "name": "@reshimu/nesher",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Irreversible action classifier for autonomous AI agents. Zero dependencies, sub-5ms, works anywhere JavaScript runs.",
   "keywords": [
     "ai-safety",
