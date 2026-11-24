@@ -231,9 +231,14 @@ const nesher = new Nesher({
   once into a bounded, deeply frozen copy, exposed as `result.classified` (read-only)
   and passed to `auditLog` as its second argument. `result.action` is still the
   caller's own object, which a callback or a getter can change after the fact; audit
-  `result.classified`. The copy is bounded (5,000 keys per object, 10,000 elements per
+  `result.classified`.   The copy is bounded (5,000 keys per object, 10,000 elements per
   array, 100,000 nodes, depth 32): an action with more top-level or `context` keys than
   that, or a cut-off executor payload, is CRITICAL `payload-uninspectable`.
+  Strings that can be commands (every string of an executor; the `target` and
+  code-carrying arguments of any tool) share a fail-closed budget of 5,000 strings /
+  1 MB. Plain data of other tools (a sheet grid, a list of records, a file body)
+  has its own budget; past it the rest is not scanned, and size alone never makes
+  such a call CRITICAL.
 - **Known limits:** this is a lexical classifier. It cannot see through
   variables, encodings or stored procedures (`a=rm; $a -rf /`, `SELECT wipe()`),
   cannot verify a self-reported `count`, and judges a tool by its name when the

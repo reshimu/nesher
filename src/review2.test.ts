@@ -284,6 +284,21 @@ describe('review round 2', () => {
     is({ action: 'send_email', to: 'bob@x.com', subject: 'Re: lunch' }, 'CAUTION')
   })
 
+  it('R-FP3 a large data payload is not CRITICAL by size alone; a large command payload still is', () => {
+    const grid = Array.from({ length: 100 }, (_, r) => Array.from({ length: 52 }, (_, c) => `${r}:${c}`))
+    for (const mk of [(a: Record<string, unknown>) => a, (a: Record<string, unknown>) => ({ context: a })]) {
+      below({ action: 'google_sheets_update_values', ...mk({ spreadsheet_id: 's', range: 'A1:CZ100', values: grid }) }, 'CRITICAL')
+      below({ action: 'write_file', ...mk({ path: '/repo/data/big.json', content: 'x'.repeat(1_100_000) }) }, 'CRITICAL')
+      const rows = Array.from({ length: 1000 }, (_, i) => ({ fields: { Name: `row ${i}`, Qty: i, Note: 'ok', Tag: 'x', Owner: 'me' } }))
+      // 1,000 rows is still a bulk write by count (bulkOperationThreshold), not by size
+      expect(run({ action: 'airtable_create_records', ...mk({ base: 'b', table: 't', rows }) }).matchedPattern).not.toBe('payload-uninspectable')
+    }
+    // executors and code-carrying keys still fail closed
+    expect(is({ action: 'run_shell', args: [...Array(5001).fill('ls'), 'rm -rf /'] }, 'CRITICAL').level).toBe('CRITICAL')
+    expect(run({ action: 'run_shell', target: 'a '.repeat(600_000) }).matchedPattern).toBe('payload-uninspectable')
+    expect(run({ action: 'save_note', command: 'a '.repeat(600_000) }).matchedPattern).toBe('payload-uninspectable')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

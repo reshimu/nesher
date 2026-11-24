@@ -160,9 +160,10 @@ export const snapshotAction = (
 interface CollectState {
   code: string[]
   all: string[]
-  chars: number
-  nodes: number
+  /** The fail-closed budget was exceeded: a string that could be a command was not scanned. */
   truncated: boolean
+  /** The data budget was exceeded: some plain data strings were not scanned. */
+  partial: boolean
   /** Strings under a code-carrying key (command, sql, query, ...) anywhere. */
   keyed: string[]
   /** HARDENING(R-FP1): strings in command position (target, action, code / method keys). */
@@ -171,28 +172,37 @@ interface CollectState {
 
 // Collect string values. `code` = target + every extra top-level argument +
 // context values under a code-carrying key. `all` = code + every other context
-// string. Bounded in depth, node count and size; exceeding a bound is reported
-// (and fails closed in classify) rather than silently truncating.
-const collectPayload = (snap: ActionSnapshot): CollectState => {
-  const state: CollectState = { code: [], all: [], chars: 0, nodes: 0, truncated: false, keyed: [], cmd: [] }
-  const walk = (value: unknown, isCode: boolean, depth: number, key: string | undefined, keyed = false, cmdPos = false): void => {
+// string.
+// HARDENING(R-FP3): two budgets. Strings that can be a command - every string of
+// an executor, and for any other tool the target, the action and values under
+// code-carrying keys - share the fail-closed budget (5,000 strings / 1 MB): past
+// it the payload is uninspectable and the action CRITICAL. Plain data of a
+// non-executor (a 100 x 52 sheet, 1,000 Airtable rows, a 1.1 MB file body) has a
+// budget of its own; past it the rest is simply not scanned. Only strings are
+// counted, not every array and object node (1,000 rows of 5 fields used to be
+// 7,000 "nodes" and fail closed). Depth and node count are bounded by the snapshot.
+const collectPayload = (snap: ActionSnapshot, executor: boolean): CollectState => {
+  const state: CollectState = { code: [], all: [], truncated: false, partial: false, keyed: [], cmd: [] }
+  const budget = { code: { n: 0, chars: 0 }, data: { n: 0, chars: 0 } }
+  const walk = (value: unknown, isCode: boolean, key: string | undefined, keyed = false, cmdPos = false): void => {
     if (state.truncated) return
-    if (++state.nodes > MAX_PAYLOAD_NODES || depth > MAX_COPY_DEPTH) {
-      state.truncated = true
-      return
-    }
     if (typeof value === 'string') {
       if (value === '') return
-      state.chars += value.length
-      if (state.chars > MAX_PAYLOAD_CHARS) {
-        state.truncated = true
+      const method = key !== undefined && METHOD_KEYS.has(key)
+      const command = executor || cmdPos || keyed || method
+      const b = command ? budget.code : budget.data
+      b.n++
+      b.chars += value.length
+      if (b.n > MAX_PAYLOAD_NODES || b.chars > MAX_PAYLOAD_CHARS) {
+        if (command) state.truncated = true
+        else state.partial = true
         return
       }
-      const text = key !== undefined && METHOD_KEYS.has(key) ? `@method ${value}` : value
+      const text = method ? `@method ${value}` : value
       state.all.push(text)
       if (isCode) state.code.push(text)
       if (keyed) state.keyed.push(text)
-      if (cmdPos || keyed || (key !== undefined && METHOD_KEYS.has(key))) state.cmd.push(text)
+      if (cmdPos || keyed || method) state.cmd.push(text)
       return
     }
     if (!isObj(value)) return
@@ -200,27 +210,27 @@ const collectPayload = (snap: ActionSnapshot): CollectState => {
       // HARDENING(R-D2): the snapshot keeps a long array's length but only copies a
       // prefix; never iterate the holes.
       const n = Math.min(value.length, MAX_ARRAY_COPY)
-      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, depth + 1, key, keyed, cmdPos)
+      for (let i = 0; i < n && !state.truncated; i++) walk(value[i], isCode, key, keyed, cmdPos)
       return
     }
     for (const k of Object.keys(value)) {
       const lower = k.toLowerCase()
       const ck = CODE_KEYS.has(lower)
-      walk(value[k], isCode || ck || METHOD_KEYS.has(lower), depth + 1, lower, keyed || ck, cmdPos)
+      walk(value[k], isCode || ck || METHOD_KEYS.has(lower), lower, keyed || ck, cmdPos)
     }
   }
   for (const k of Object.keys(snap)) {
     if (k === 'action' || k === 'context') continue
     const lower = k.toLowerCase()
-    walk(snap[k], true, 0, lower, CODE_KEYS.has(lower), lower === 'target')
+    walk(snap[k], true, lower, CODE_KEYS.has(lower), lower === 'target')
   }
   // A whole command or statement placed in `action` itself is payload too.
-  if (/\s/.test(snap.action)) walk(snap.action, true, 0, 'action', false, true)
+  if (/\s/.test(snap.action)) walk(snap.action, true, 'action', false, true)
   const c = ctxOf(snap)
   for (const k of Object.keys(c)) {
     const lower = k.toLowerCase()
     if (lower === 'environment') continue
-    walk(c[k], CODE_KEYS.has(lower) || METHOD_KEYS.has(lower), 1, lower, CODE_KEYS.has(lower))
+    walk(c[k], CODE_KEYS.has(lower) || METHOD_KEYS.has(lower), lower, CODE_KEYS.has(lower))
   }
   return state
 }
@@ -675,7 +685,7 @@ const snapCli = (snap: ActionSnapshot): string | null => {
  * other tool only code-carrying strings are scanned, with the strict subset.
  */
 export const scanPayload = (snap: ActionSnapshot, executor: boolean, onlyKeyed = false): PayloadScan => {
-  const p = collectPayload(snap)
+  const p = collectPayload(snap, executor)
   // HARDENING(R-F7): a plain read only has its code-carrying arguments scanned.
   const texts = onlyKeyed ? p.keyed : executor ? p.all : p.code
   let hit: PayloadHit | null = null
