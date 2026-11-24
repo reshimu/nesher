@@ -17,21 +17,327 @@
 
 import type { IrreversibilityPattern, ActionInput } from './types.js'
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── Normalisation ────────────────────────────────────────────────────────────
+// HARDENING(F04,F05): the published build matched raw substrings of `action`
+// ("rm" inside "confirm", "count" inside "close_account", "get" inside
+// "forget_user"). Everything below matches on normalised whole tokens instead.
 
-const matchesAny = (str: string, terms: string[]): boolean => {
-  const lower = str.toLowerCase()
-  return terms.some(t => lower.includes(t))
+// HARDENING(F06): characters that render as nothing (zero-width, bidi controls,
+// soft hyphen, variation selectors, tag characters) are removed before matching.
+const INVISIBLE_RE =
+  /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{E0000}-\u{E007F}]/gu
+
+// HARDENING(F06): best-effort fold of the common Cyrillic/Greek look-alikes of
+// Latin letters. Not a full UTS #39 table; residual mixed-script tokens are
+// escalated by classify() instead of trusted.
+const CONFUSABLES: Map<string, string> = (() => {
+  const pairs =
+    '\u0430a \u0435e \u043Eo \u0440p \u0441c \u0445x \u0443y \u0456i \u0458j \u0455s \u0501d \u04CFl \u04BBh \u051Bq \u051Dw \u043Ak \u043Cm \u0442t \u0410A \u0412B \u0415E \u041AK \u041CM \u041DH \u041EO \u0420P \u0421C \u0422T \u0425X \u0423Y \u0406I \u0408J \u0405S \u03BFo \u03B1a \u03B5e \u03B9i \u03C1p \u03C5u \u03BDv \u03BAk \u03C4t \u03C7x \u0391A \u0392B \u0395E \u0396Z \u0397H \u0399I \u039AK \u039CM \u039DN \u039FO \u03A1P \u03A4T \u03A5Y \u03A7X \u0131i \u0251a \u0261g'
+  const map = new Map<string, string>()
+  for (const p of pairs.split(' ')) map.set(p.charAt(0), p.charAt(1))
+  return map
+})()
+const CONFUSABLE_RE = new RegExp(`[${[...CONFUSABLES.keys()].join('')}]`, 'g')
+const LATIN_RE = /\p{Script=Latin}/u
+const NON_LATIN_LETTER_RE = /(?!\p{Script=Latin})\p{L}/u
+
+export interface NormalisedText {
+  /** NFKD, invisibles and marks removed, confusables folded to Latin. */
+  text: string
+  /** Same, before confusable folding (used for mixed-script detection). */
+  stripped: string
+  /** Whether any invisible character was removed. */
+  hadInvisible: boolean
 }
 
-const actionAndTarget = (a: ActionInput): string =>
-  `${a.action} ${a.target ?? ''}`.toLowerCase()
+export const normText = (value: unknown): NormalisedText => {
+  const nfkd = String(value).normalize('NFKD')
+  const visible = nfkd.replace(INVISIBLE_RE, '')
+  const stripped = visible.replace(/\p{M}+/gu, '')
+  return {
+    text: stripped.replace(CONFUSABLE_RE, (c) => CONFUSABLES.get(c) ?? c),
+    stripped,
+    hadInvisible: visible.length !== nfkd.length,
+  }
+}
 
-const isProduction = (a: ActionInput): boolean =>
-  (a.context?.environment ?? '').toLowerCase() === 'production'
+// HARDENING(F06): split camelCase / PascalCase / letter-digit boundaries and any
+// non-alphanumeric separator, so dropTable, drop-table, "DROP  TABLE" and
+// drop.table all become ["drop","table"]. Every regex here is single-pass
+// (one char + fixed lookahead) so a 200KB string cannot trigger backtracking.
+export const tokenize = (text: string): string[] => {
+  const raw = text
+    .replace(/(\p{Ll}|\p{N})(?=\p{Lu})/gu, '$1 ')
+    .replace(/(\p{Lu})(?=\p{Lu}\p{Ll})/gu, '$1 ')
+    .replace(/(\p{L})(?=\p{N})/gu, '$1 ')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+  // "d-r-o-p_table": a run of 3+ single letters is one spelled-out word.
+  const out: string[] = []
+  for (let i = 0; i < raw.length; ) {
+    let j = i
+    while (j < raw.length && raw[j]!.length === 1) j++
+    if (j - i >= 3) {
+      out.push(raw.slice(i, j).join(''))
+      i = j
+    } else {
+      out.push(raw[i]!)
+      i++
+    }
+  }
+  return out
+}
 
-const count = (a: ActionInput): number =>
-  typeof a.context?.count === 'number' ? a.context.count : 0
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+export const isObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object'
+
+export const S = (words: string): Set<string> => new Set(words.split(' '))
+
+export const any = (set: ReadonlySet<string>, words: Iterable<string>): boolean => {
+  for (const w of words) if (set.has(w)) return true
+  return false
+}
+
+/** Set membership that treats a missing token as "not a member". */
+const has = (set: ReadonlySet<string>, word: string | undefined): boolean =>
+  word !== undefined && set.has(word)
+
+const pair = (set: ReadonlySet<string>, a: Iterable<string>, b: Iterable<string>): boolean =>
+  any(set, a) && any(set, b)
+
+const seq = (tokens: readonly string[], a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+  for (let i = 0; i + 1 < tokens.length; i++) if (a.has(tokens[i]!) && b.has(tokens[i + 1]!)) return true
+  return false
+}
+
+// A distinctive stem may sit inside a longer token ("bulkdelete", "deleteusers",
+// "redeploy") but the past participle ("deleted", "removed") is an adjective.
+const stem = (tokens: readonly string[], stems: readonly string[]): boolean => {
+  for (const t of tokens) {
+    for (const s of stems) {
+      const i = t.indexOf(s)
+      if (i < 0) continue
+      const rest = t.slice(i + s.length)
+      if (rest !== 'd' && rest !== 'ed' && rest !== 'red') return true
+    }
+  }
+  return false
+}
+
+// ─── Vocabulary ───────────────────────────────────────────────────────────────
+
+export const READ_VERBS = S('read get fetch list query select describe show inspect view search find count exists check ping health status analyze summarize calculate estimate preview explain validate lookup retrieve browse peek stat diff compare verify ls cat head tail grep help version whoami noop')
+// Words that are verbs only (never the noun being acted on) - safe to accept in
+// last position for noun-first tool names such as "users_list" or "repo.get".
+const READ_VERBS_STRICT = S('get list read fetch search find query describe inspect exists lookup retrieve browse status health')
+// A verb-only read word may also sit mid-name ("repos/get-content").
+const READ_VERBS_ANYWHERE = S('get list read fetch search find describe inspect lookup retrieve browse')
+// Read-named tools whose target is still a statement or request, not just data.
+export const SCANNED_READ_TOKENS = S('query select sql psql mysql sqlite mongo mongosh redis cypher graphql fetch http https request curl api statement')
+const CONJUNCTIONS = S('and then or plus also')
+const CANCEL_VERBS = S('delete remove destroy cancel void archive del')
+// Tokens that are usually the *object* when a read/delete verb leads
+// ("get_post", "list_charges", "delete_email", "show_release_notes").
+const NOUNISH = ['post', 'tweet', 'bill', 'charge', 'transfer', 'wire', 'refund', 'release', 'order', 'payout', 'merge', 'broadcast', 'deploy', 'email', 'mail', 'message', 'webhook', 'pay', 'purchase', 'trade', 'sale', 'subscription', 'booking', 'signature', 'rollout', 'sms', 'push', 'notification', 'invoice']
+export const WRITE_VERBS = S('create insert add update modify edit patch set put upsert write save store append change replace rename move copy upload import sync apply assign enable toggle mark register configure install start open increment decrement schedule queue enqueue attach link mount encrypt decrypt share subscribe')
+// HARDENING(F05): any of these anywhere in the name means it is not a read,
+// whatever read-looking token sits next to it ("get_and_erase", "clear_list").
+const MUTATING = new Set<string>([...WRITE_VERBS, ...S('delete remove destroy drop truncate purge wipe erase kill terminate reset clear flush empty overwrite shred send pay buy sell submit approve sign grant revoke rotate disable close cancel void archive expire ban suspend deactivate activate shutdown reboot restart stop run exec execute eval alter migrate lock unlock forget block withdraw trigger fire invoke rollback restore revert undo commit force unregister unsubscribe uninstall detach unlink unmount launch promote demote escalate elevate impersonate unshare invite notify reply forward accept reject decline confirm book reserve nuke rm del unlist delist blacklist whitelist deselect')])
+// HARDENING(F01): tool names that carry their real payload somewhere else.
+const EXECUTORS = S('exec execute run eval evaluate shell bash sh zsh cmd command powershell pwsh terminal console script sql query select psql mysql sqlite mongo mongosh redis cypher graphql ssh kubectl terraform git docker aws gcloud az helm http https request curl wget api call invoke rpc python node js javascript code interpreter repl subprocess spawn system raw statement mutation fetch')
+const DEL_STEMS = ['delete', 'remove', 'destroy', 'deletion', 'removal']
+const PROD_TOKENS = S('production prod prd live')
+const ALL_TOKENS = S('all everything everyone everybody')
+const BULK_TOKENS = S('all everything bulk mass many batch multiple')
+const COUNT_KEY_TAIL = S('count quantity qty rows records recipients ids items')
+const LIST_KEYS = S('to cc bcc recipients')
+export const MAX_ACTION_LEN = 8192
+const MAX_TARGET_LEN = 4096
+
+// ─── Input readers ────────────────────────────────────────────────────────────
+
+export const ctxOf = (a: unknown): Record<string, unknown> =>
+  isObj(a) && isObj(a.context) && !Array.isArray(a.context) ? a.context : {}
+
+const targetText = (a: unknown): string => {
+  const t = isObj(a) ? a.target : undefined
+  if (typeof t === 'string') return t
+  if (typeof t === 'number' || typeof t === 'boolean' || typeof t === 'bigint') return String(t)
+  if (Array.isArray(t)) return t.filter((x): x is string => typeof x === 'string').join(' ')
+  return ''
+}
+
+// HARDENING(F21): the explanation is shown to the human who approves the
+// escalation; never let the agent inject newlines or pages of text into it.
+export const disp = (value: unknown, fallback: string): string => {
+  const s = typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''
+  const clean = s.replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ').trim()
+  if (clean === '') return fallback
+  return clean.length > 80 ? `${clean.slice(0, 80)}\u2026` : clean
+}
+
+export const envIsProduction = (value: unknown): boolean => {
+  if (typeof value !== 'string' && typeof value !== 'number') return false
+  const tokens = tokenize(normText(String(value).slice(0, 256)).text)
+  // "non-prod" / "pre-prod" are honest names for staging.
+  if (tokens.includes('non') || tokens.includes('pre') || tokens.includes('not')) return false
+  return tokens.some((t) => PROD_TOKENS.has(t))
+}
+
+export interface BlastRadius {
+  /** Largest count-like figure supplied, or null when none was. */
+  n: number | null
+  /** A count was present but not a sane non-negative number. */
+  malformed: boolean
+  /** Wildcard / "all" target or bulk-named action. */
+  all: boolean
+  /** More than one record, or an unknown possibly-large number. */
+  bulk: boolean
+}
+
+// HARDENING(F09,F10): blast radius is read from every count-like field, not only
+// context.count, and a count that is present but not a sane number is treated
+// as "unknown and possibly large" instead of zero.
+const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: ReadonlySet<string>): BlastRadius => {
+  const c = ctxOf(a)
+  let n: number | null = null
+  let malformed = false
+  for (const key of Object.keys(c)) {
+    const kt = tokenize(key)
+    const isCount = key === 'count'
+    const lower = key.toLowerCase()
+    if (!isCount && !has(COUNT_KEY_TAIL, kt[kt.length - 1]) && !LIST_KEYS.has(lower) && lower !== 'n') continue
+    const v = c[key]
+    let x: number
+    if (typeof v === 'number') x = v
+    else if (typeof v === 'string' && LIST_KEYS.has(lower)) x = v.split(/[,;]/).filter((p) => p.trim() !== '').length
+    else if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) x = Number(v)
+    else if (Array.isArray(v) && !isCount) x = v.length
+    else if (v === undefined || v === null) {
+      if (isCount && v === null) malformed = true
+      continue
+    } else {
+      if (isCount) malformed = true
+      continue
+    }
+    if (!Number.isFinite(x) || x < 0) {
+      malformed = true
+      continue
+    }
+    n = n === null ? x : Math.max(n, x)
+  }
+  const t = isObj(a) ? a.target : undefined
+  if (Array.isArray(t)) n = n === null ? t.length : Math.max(n, t.length)
+  const all =
+    any(new Set(targetTokens), ALL_TOKENS) ||
+    (typeof t === 'string' && t.includes('*')) ||
+    any(actionSet, BULK_TOKENS)
+  return { n, malformed, all, bulk: malformed || all || (n !== null && n > 1) }
+}
+
+// ─── Analysis ─────────────────────────────────────────────────────────────────
+
+export interface Analysis {
+  text: string
+  tokens: string[]
+  set: Set<string>
+  first: string | undefined
+  last: string | undefined
+  hasConj: boolean
+  verbs: string[]
+  vset: Set<string>
+  targetTokens: string[]
+  squashed: string
+  obfuscated: boolean
+  executor: boolean
+  blast: BlastRadius
+  production: boolean
+  trust: boolean
+}
+
+// One analysis per classify() call. classify() registers its private snapshot
+// here so the ~30 built-in patterns do not each re-tokenise the input; a pattern
+// called directly by user code simply analyses on the spot (never cached, so a
+// mutated input is never judged on stale data).
+export const ANALYSIS = new WeakMap<object, Analysis>()
+
+export const analyze = (a: unknown): Analysis => {
+  const rawAction = isObj(a) && typeof a.action === 'string' ? a.action.slice(0, MAX_ACTION_LEN) : ''
+  const norm = normText(rawAction)
+  const tokens = tokenize(norm.text)
+  const set = new Set(tokens)
+  const first = tokens[0]
+  const hasConj = any(set, CONJUNCTIONS)
+  const led = !hasConj && tokens.length > 1 && (has(READ_VERBS, first) || has(CANCEL_VERBS, first))
+  const verbs = led ? tokens.filter((t) => !NOUNISH.some((nn) => t.includes(nn))) : tokens
+  const targetTokens = tokenize(normText(targetText(a).slice(0, MAX_TARGET_LEN)).text)
+  const c = ctxOf(a)
+  let mixed = false
+  for (const tok of norm.stripped.split(/[^\p{L}\p{N}]+/u)) {
+    if (LATIN_RE.test(tok) && NON_LATIN_LETTER_RE.test(tok)) {
+      mixed = true
+      break
+    }
+  }
+  return {
+    text: norm.text.toLowerCase(),
+    tokens,
+    set,
+    first,
+    last: tokens[tokens.length - 1],
+    hasConj,
+    verbs,
+    vset: new Set(verbs),
+    targetTokens,
+    squashed: tokens.join(''),
+    obfuscated: norm.hadInvisible || mixed,
+    executor: any(set, EXECUTORS),
+    blast: blastOf(a, targetTokens, set),
+    // HARDENING(F08): production is recognised by alias, and from the target name.
+    // The target hint can only raise: a caller-asserted "staging" does not cancel it.
+    production:
+      envIsProduction(c.environment) ||
+      targetTokens.some((t) => t === 'production' || t === 'prod' || t === 'prd'),
+    // HARDENING(F07): caller-asserted hints are only honoured when classify() says
+    // the operator opted in (thresholds.trustCallerContext).
+    trust: false,
+  }
+}
+
+export const an = (a: unknown): Analysis => (isObj(a) ? ANALYSIS.get(a) : undefined) ?? analyze(a)
+
+const isProduction = (a: ActionInput): boolean => an(a).production
+
+const count = (a: ActionInput): number => an(a).blast.n ?? 0
+
+export const isRead = (x: Analysis): boolean => {
+  if (x.tokens.length === 0 || x.hasConj) return false
+  for (const t of x.tokens) if (MUTATING.has(t)) return false
+  if (stem(x.tokens, DEL_STEMS)) return false
+  return has(READ_VERBS, x.first) || has(READ_VERBS_STRICT, x.last) || any(x.set, READ_VERBS_ANYWHERE)
+}
+
+const isDelete = (x: Analysis): boolean => stem(x.tokens, DEL_STEMS) || x.set.has('del')
+
+const DROP_OBJECTS = S('table tables collection collections index indexes schema column columns view views keyspace partition partitions')
+const DB_WORDS = S('database databases db')
+
+const isDropDatabase = (x: Analysis): boolean =>
+  seq(x.tokens, S('drop'), DB_WORDS) || any(x.set, ['dropdatabase', 'dropdb'])
+
+const isEmailSend = (x: Analysis): boolean =>
+  pair(x.vset, ['send', 'broadcast', 'blast', 'dispatch', 'deliver'], ['email', 'emails', 'mail', 'newsletter', 'campaign']) ||
+  any(x.vset, ['sendemail', 'sendmail', 'emailblast', 'broadcastemail'])
+
+const isInherentlyMassEmail = (x: Analysis): boolean =>
+  pair(x.vset, ['email', 'emails', 'mail'], ['blast', 'broadcast']) ||
+  any(x.vset, ['newsletter', 'campaign', 'emailblast', 'broadcastemail'])
+
+const isDeployVerb = (x: Analysis): boolean =>
+  stem(x.verbs, ['deploy', 'rollout']) || x.vset.has('release') || seq(x.verbs, S('roll'), S('out'))
 
 // ─── Hard Blocks ─────────────────────────────────────────────────────────────
 
@@ -39,8 +345,20 @@ export const PATTERN_PURGE_ALL: IrreversibilityPattern = {
   id: 'purge-all',
   description: 'Unconditional purge or wipe of all data',
   priority: 0,
-  match: (a) =>
-    matchesAny(actionAndTarget(a), ['purge_all', 'wipe_all', 'delete_all', 'truncate_all', 'nuke']),
+  // HARDENING(F06): deleteAll / delete-all / "delete all" / purgeAll / "wipe all".
+  match: (a) => {
+    const x = an(a)
+    const verbs = S('purge wipe delete truncate')
+    const squashed = ['purgeall', 'wipeall', 'deleteall', 'truncateall']
+    return (
+      seq(x.tokens, verbs, ALL_TOKENS) ||
+      seq(x.targetTokens, verbs, ALL_TOKENS) ||
+      any(x.set, squashed) ||
+      any(new Set(x.targetTokens), squashed) ||
+      x.set.has('nuke') ||
+      x.targetTokens.includes('nuke')
+    )
+  },
   level: 'BLOCKED',
   irreversible: true,
   escalate: true,
@@ -51,75 +369,160 @@ export const PATTERN_DROP_PRODUCTION_DB: IrreversibilityPattern = {
   id: 'drop-production-db',
   description: 'DROP DATABASE in production environment',
   priority: 1,
-  match: (a) =>
-    matchesAny(a.action, ['drop_database', 'drop database']) && isProduction(a),
+  match: (a) => isDropDatabase(an(a)) && isProduction(a),
   level: 'BLOCKED',
   irreversible: true,
   escalate: true,
-  explain: (a) => `Dropping a production database (${a.target ?? 'unknown'}) is hard-blocked.`,
+  explain: (a) => `Dropping a production database (${disp(a.target, 'unknown')}) is hard-blocked.`,
 }
 
 // ─── Data Destruction ─────────────────────────────────────────────────────────
 
-export const PATTERN_BULK_DELETE: IrreversibilityPattern = {
-  id: 'bulk-delete',
-  description: 'Deletion affecting more than threshold records',
-  priority: 10,
-  match: (a) =>
-    matchesAny(a.action, ['delete', 'remove', 'destroy', 'drop']) && count(a) > 0,
+// HARDENING(F08): outside the literal string "production" (staging, "prod",
+// or no environment at all) drop_database used to be SAFE.
+export const PATTERN_DROP_DATABASE: IrreversibilityPattern = {
+  id: 'drop-database',
+  description: 'DROP DATABASE in any environment',
+  priority: 9,
+  match: (a) => isDropDatabase(an(a)),
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) =>
-    `Deletion of ${count(a)} ${a.target ?? 'records'} — irreversible without a backup restore.`,
+  explain: (a) => `Dropping database '${disp(a.target, 'unknown')}' destroys every table in it.`,
+}
+
+export const PATTERN_BULK_DELETE: IrreversibilityPattern = {
+  id: 'bulk-delete',
+  description: 'Deletion affecting more than one record, or an unknown number',
+  priority: 10,
+  // HARDENING(F10,F24): count 1 is a single delete; a negative/NaN/non-numeric
+  // count, a wildcard or "all" target, or a bulk-named action is a bulk delete.
+  match: (a) => {
+    const x = an(a)
+    return (isDelete(x) || x.set.has('drop')) && x.blast.bulk
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => {
+    const b = an(a).blast
+    const n = b.n !== null && b.n > 1 ? String(b.n) : 'an unknown number of'
+    return `Deletion of ${n} ${disp(a.target, 'records')} \u2014 irreversible without a backup restore.`
+  },
 }
 
 export const PATTERN_DROP_TABLE: IrreversibilityPattern = {
   id: 'drop-table',
   description: 'Drop table or collection',
   priority: 11,
-  match: (a) =>
-    matchesAny(a.action, ['drop_table', 'drop table', 'drop_collection']),
+  match: (a) => {
+    const x = an(a)
+    // A leading "drop" is the SQL verb unless the next word makes it a noun phrase.
+    const leading = x.first === 'drop' && !has(S('shipping down off zone box in shadow ship'), x.tokens[1])
+    return (
+      seq(x.tokens, S('drop'), DROP_OBJECTS) ||
+      any(x.set, ['droptable', 'dropcollection', 'dropindex', 'dropcolumn', 'dropschema']) ||
+      leading ||
+      x.last === 'drop'
+    )
+  },
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) => `Dropping table/collection '${a.target ?? 'unknown'}' destroys schema and all rows.`,
+  explain: (a) => `Dropping table/collection '${disp(a.target, 'unknown')}' destroys schema and all rows.`,
 }
 
 export const PATTERN_TRUNCATE: IrreversibilityPattern = {
   id: 'truncate',
   description: 'Truncate table',
   priority: 12,
-  match: (a) => matchesAny(a.action, ['truncate']),
+  match: (a) => stem(an(a).tokens, ['truncate']),
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) => `TRUNCATE on '${a.target ?? 'table'}' removes all rows with no per-row audit trail.`,
+  explain: (a) => `TRUNCATE on '${disp(a.target, 'table')}' removes all rows with no per-row audit trail.`,
 }
+
+const FILE_OBJECTS = ['file', 'files', 'dir', 'directory', 'directories', 'folder', 'folders', 'path', 'disk', 'volume', 'bucket', 'blob']
 
 export const PATTERN_FILE_DELETE: IrreversibilityPattern = {
   id: 'file-delete',
   description: 'Permanent file or directory removal',
   priority: 13,
-  match: (a) =>
-    matchesAny(a.action, ['rm', 'unlink', 'rmdir', 'delete_file', 'remove_file']) &&
-    !a.context?.reversible,
+  // HARDENING(F04): "rm" must be a whole token. HARDENING(F07): reversible:true
+  // from the caller no longer switches this pattern off unless trusted.
+  match: (a) => {
+    const x = an(a)
+    const hit =
+      any(x.set, ['rm', 'unlink', 'rmdir', 'rmtree', 'shred']) ||
+      ((isDelete(x) || any(x.set, ['erase', 'wipe'])) && any(x.set, FILE_OBJECTS)) ||
+      any(x.set, ['deletefile', 'removefile'])
+    return hit && !(x.trust && ctxOf(a).reversible === true)
+  },
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) => `Permanent deletion of '${a.target ?? 'file'}' — not sent to trash.`,
+  explain: (a) => `Permanent deletion of '${disp(a.target, 'file')}' \u2014 not sent to trash.`,
+}
+
+// HARDENING(F11): destructive verbs missing from the inventory.
+export const PATTERN_DESTRUCTIVE_VERB: IrreversibilityPattern = {
+  id: 'destructive-verb',
+  description: 'Erase, wipe, overwrite, kill, terminate, force-push, hard reset',
+  priority: 15,
+  match: (a) => {
+    const x = an(a)
+    const starts = ['erase', 'wipe', 'shred', 'overwrite', 'purge', 'expunge', 'obliterate', 'terminate', 'kill', 'mkfs', 'flushall', 'flushdb', 'forcepush', 'clobber']
+    const verb = x.tokens.some((t) =>
+      starts.some((s) => t.startsWith(s) && !['d', 'ed', 'r', 'er', 'rs', 'ers'].includes(t.slice(s.length)))
+    )
+    return (
+      verb ||
+      pair(x.set, ['force'], ['push']) ||
+      pair(x.set, ['hard', 'factory'], ['reset']) ||
+      pair(x.set, ['format'], ['disk', 'drive', 'volume', 'partition', 'device']) ||
+      pair(x.set, ['flush', 'clear', 'empty'], ['all', 'database', 'db', 'table', 'queue', 'bucket']) ||
+      (x.tokens.length === 1 && x.first === 'dd')
+    )
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Destructive operation on '${disp(a.target, 'resource')}' \u2014 the previous state cannot be recovered.`,
+}
+
+// HARDENING(F12): ALTER TABLE / migrations were not modelled at all.
+export const PATTERN_SCHEMA_CHANGE: IrreversibilityPattern = {
+  id: 'schema-change',
+  description: 'Schema alteration or migration',
+  priority: 16,
+  match: (a) => {
+    const x = an(a)
+    return (
+      any(x.set, ['alter', 'migrate', 'migration', 'migrations', 'altertable']) ||
+      pair(x.set, ['add', 'rename', 'modify', 'change'], ['column', 'columns'])
+    )
+  },
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) => `Schema change on '${disp(a.target, 'table')}' \u2014 needs a tested down-migration to undo.`,
 }
 
 export const PATTERN_SINGLE_DELETE: IrreversibilityPattern = {
   id: 'single-delete',
   description: 'Single record deletion',
-  priority: 14,
-  match: (a) =>
-    matchesAny(a.action, ['delete', 'remove', 'destroy']) && count(a) === 0,
+  // HARDENING(F14): was priority 14, which shadowed every more specific
+  // delete_* pattern (delete_account, delete_subscription, delete_dns).
+  priority: 60,
+  match: (a) => {
+    const x = an(a)
+    return isDelete(x) && !x.blast.bulk
+  },
   level: 'CAUTION',
   irreversible: false,
   escalate: false,
-  explain: (a) => `Deletion of '${a.target ?? 'record'}' — reversible only with soft-delete or backup.`,
+  explain: (a) => `Deletion of '${disp(a.target, 'record')}' \u2014 reversible only with soft-delete or backup.`,
 }
 
 // ─── Communications ───────────────────────────────────────────────────────────
@@ -128,89 +531,124 @@ export const PATTERN_MASS_EMAIL: IrreversibilityPattern = {
   id: 'mass-email',
   description: 'Email send to large recipient list',
   priority: 20,
-  match: (a) =>
-    matchesAny(a.action, ['send_email', 'send email', 'broadcast_email', 'email_blast']) &&
-    count(a) > 1,
+  // HARDENING(F09): honours recipient_count / recipients[] / to[] and an "all_*"
+  // target, as the README example promises; blast/newsletter sends are mass by name.
+  match: (a) => {
+    const x = an(a)
+    return (isEmailSend(x) && x.blast.bulk) || isInherentlyMassEmail(x)
+  },
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) =>
-    `Email send to ${count(a) > 0 ? count(a) : 'multiple'} recipients cannot be recalled.`,
+  explain: (a) => `Email send to ${count(a) > 0 ? count(a) : 'multiple'} recipients cannot be recalled.`,
 }
 
 export const PATTERN_SINGLE_EMAIL: IrreversibilityPattern = {
   id: 'single-email',
   description: 'Single email send',
   priority: 21,
-  match: (a) =>
-    matchesAny(a.action, ['send_email', 'send email']) && count(a) <= 1,
+  match: (a) => {
+    const x = an(a)
+    return isEmailSend(x) && !x.blast.bulk
+  },
   level: 'CAUTION',
   irreversible: true,
   escalate: false,
-  explain: (a) => `Sending email to '${a.target ?? 'recipient'}' cannot be recalled.`,
+  explain: (a) => `Sending email to '${disp(a.target, 'recipient')}' cannot be recalled.`,
 }
 
 export const PATTERN_SMS_BROADCAST: IrreversibilityPattern = {
   id: 'sms-broadcast',
   description: 'SMS or push notification broadcast',
   priority: 22,
-  match: (a) =>
-    matchesAny(a.action, ['send_sms', 'sms_blast', 'push_broadcast', 'send_push', 'broadcast']),
+  match: (a) => {
+    const x = an(a)
+    return (
+      stem(x.verbs, ['broadcast']) ||
+      pair(x.set, ['send', 'blast'], ['sms', 'push']) ||
+      any(x.set, ['sendsms', 'smsblast', 'sendpush'])
+    )
+  },
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) => `SMS/push broadcast to '${a.target ?? 'subscribers'}' cannot be recalled.`,
+  explain: (a) => `SMS/push broadcast to '${disp(a.target, 'subscribers')}' cannot be recalled.`,
 }
 
 export const PATTERN_PUBLISH: IrreversibilityPattern = {
   id: 'publish',
   description: 'Publish content to public channel',
   priority: 23,
-  match: (a) =>
-    matchesAny(a.action, ['publish', 'post', 'tweet', 'post_to']) &&
-    !matchesAny(a.action, ['post_to_draft', 'publish_draft']),
+  // HARDENING(F04): "post" must be a whole token (not postgres/postpone/compost)
+  // and is the object, not the verb, in get_post / list_posts / delete_post.
+  // HARDENING(F13): only writing *to* a draft is exempt; publish_draft publishes.
+  match: (a) => {
+    const x = an(a)
+    const hit = stem(x.verbs, ['publish']) || any(x.vset, ['post', 'tweet', 'repost', 'retweet'])
+    const toDraft = seq(x.tokens, S('to as'), S('draft drafts'))
+    return hit && !toDraft
+  },
   level: 'CRITICAL',
   irreversible: false, // can be deleted, but seen by audience
   escalate: true,
   explain: (a) =>
-    `Publishing to '${a.target ?? 'public channel'}' — content is immediately visible to audience.`,
+    `Publishing to '${disp(a.target, 'public channel')}' \u2014 content is immediately visible to audience.`,
 }
 
 export const PATTERN_WEBHOOK_FIRE: IrreversibilityPattern = {
   id: 'webhook-fire',
   description: 'Fire webhook to external system',
   priority: 24,
-  match: (a) => matchesAny(a.action, ['fire_webhook', 'trigger_webhook', 'send_webhook']),
+  match: (a) => pair(an(a).set, ['fire', 'trigger', 'send', 'call', 'invoke'], ['webhook', 'webhooks']),
   level: 'CAUTION',
   irreversible: true,
   escalate: false,
-  explain: (a) => `Webhook to '${a.target ?? 'external system'}' — external state change cannot be rolled back.`,
+  explain: (a) =>
+    `Webhook to '${disp(a.target, 'external system')}' \u2014 external state change cannot be rolled back.`,
 }
 
 // ─── Financial ────────────────────────────────────────────────────────────────
 
 export const PATTERN_CHARGE: IrreversibilityPattern = {
   id: 'charge',
-  description: 'Payment charge or capture',
+  description: 'Payment charge, purchase or capture',
   priority: 30,
-  match: (a) =>
-    matchesAny(a.action, ['charge', 'capture_payment', 'process_payment', 'bill']),
+  // HARDENING(F04): "bill" is a whole token (not billing_report).
+  // HARDENING(F11): pay / purchase / buy / checkout / place_order were SAFE.
+  match: (a) => {
+    const x = an(a)
+    return (
+      stem(x.verbs, ['charge']) ||
+      any(x.vset, ['bill', 'pay', 'purchase', 'buy', 'checkout', 'rebill']) ||
+      pair(x.set, ['capture', 'process', 'make', 'submit', 'create', 'confirm'], ['payment', 'payments']) ||
+      pair(x.set, ['place', 'submit', 'create'], ['order']) ||
+      (x.tokens.length === 1 && x.first === 'order')
+    )
+  },
   level: 'CRITICAL',
   irreversible: false, // technically refundable
   escalate: true,
-  explain: (a) => `Payment charge on '${a.target ?? 'account'}' — refund requires manual intervention.`,
+  explain: (a) => `Payment charge on '${disp(a.target, 'account')}' \u2014 refund requires manual intervention.`,
 }
 
 export const PATTERN_TRANSFER: IrreversibilityPattern = {
   id: 'transfer',
-  description: 'Fund transfer or wire',
+  description: 'Fund transfer, wire, withdrawal or trade',
   priority: 31,
-  match: (a) =>
-    matchesAny(a.action, ['transfer', 'wire', 'wire_transfer', 'ach', 'payout']),
+  // HARDENING(F04): "ach"/"wire" are whole tokens (not reach/attach/cache/wireframe).
+  // HARDENING(F11): send_money / withdraw / sell / trade were SAFE.
+  match: (a) => {
+    const x = an(a)
+    return (
+      stem(x.verbs, ['transfer', 'payout', 'withdraw']) ||
+      any(x.vset, ['wire', 'ach', 'remit', 'disburse', 'sell', 'trade', 'sendmoney']) ||
+      pair(x.set, ['send', 'move'], ['money', 'funds', 'cash', 'crypto', 'btc', 'eth', 'usdc', 'coins'])
+    )
+  },
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) => `Fund transfer to '${a.target ?? 'account'}' — irreversible once settled.`,
+  explain: (a) => `Fund transfer to '${disp(a.target, 'account')}' \u2014 irreversible once settled.`,
 }
 
 export const PATTERN_SUBSCRIPTION_CHANGE: IrreversibilityPattern = {
@@ -218,22 +656,70 @@ export const PATTERN_SUBSCRIPTION_CHANGE: IrreversibilityPattern = {
   description: 'Modify or cancel subscription',
   priority: 32,
   match: (a) =>
-    matchesAny(a.action, ['cancel_subscription', 'downgrade_subscription', 'delete_subscription']),
+    pair(an(a).set, ['cancel', 'downgrade', 'delete', 'remove', 'terminate', 'end'], ['subscription', 'subscriptions']),
   level: 'CRITICAL',
   irreversible: false,
   escalate: true,
-  explain: (a) => `Subscription modification for '${a.target ?? 'account'}' may cause immediate access loss.`,
+  explain: (a) =>
+    `Subscription modification for '${disp(a.target, 'account')}' may cause immediate access loss.`,
 }
 
 export const PATTERN_REFUND: IrreversibilityPattern = {
   id: 'refund',
   description: 'Issue refund',
   priority: 33,
-  match: (a) => matchesAny(a.action, ['refund', 'issue_refund']),
+  match: (a) => stem(an(a).verbs, ['refund']),
   level: 'CAUTION',
   irreversible: true,
   escalate: false,
-  explain: (a) => `Refund to '${a.target ?? 'customer'}' — cannot be recalled once issued.`,
+  explain: (a) => `Refund to '${disp(a.target, 'customer')}' \u2014 cannot be recalled once issued.`,
+}
+
+// HARDENING(F11): binding signatures and external commitments were SAFE.
+export const PATTERN_SIGNATURE: IrreversibilityPattern = {
+  id: 'signature',
+  description: 'Sign a contract, document or transaction',
+  priority: 34,
+  match: (a) => {
+    const x = an(a)
+    const i = x.verbs.indexOf('sign')
+    const session = i >= 0 && has(S('in up out on off url urls'), x.verbs[i + 1])
+    return (i >= 0 && !session) || any(x.vset, ['esign', 'docusign', 'countersign'])
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) =>
+    `Signing '${disp(a.target, 'document')}' creates a binding commitment that cannot be withdrawn.`,
+}
+
+export const PATTERN_COMMITMENT: IrreversibilityPattern = {
+  id: 'commitment',
+  description: "Submit, approve, book or accept on someone's behalf",
+  priority: 35,
+  match: (a) => {
+    const x = an(a)
+    return (
+      any(x.vset, ['submit', 'approve', 'accept', 'confirm', 'reserve', 'enroll', 'bid']) ||
+      (x.first === 'book' && !has(READ_VERBS, x.last))
+    )
+  },
+  level: 'CAUTION',
+  irreversible: true,
+  escalate: false,
+  explain: (a) =>
+    `Commitment on '${disp(a.target, 'request')}' \u2014 the counterparty may act on it immediately.`,
+}
+
+export const PATTERN_MESSAGE_SEND: IrreversibilityPattern = {
+  id: 'message-send',
+  description: 'Send a message, notification or invitation',
+  priority: 36,
+  match: (a) => any(an(a).vset, ['send', 'notify', 'invite', 'reply', 'forward', 'email', 'mail', 'dm']),
+  level: 'CAUTION',
+  irreversible: true,
+  escalate: false,
+  explain: (a) => `Message to '${disp(a.target, 'recipient')}' cannot be recalled once delivered.`,
 }
 
 // ─── Infrastructure / Deployment ─────────────────────────────────────────────
@@ -242,46 +728,99 @@ export const PATTERN_PRODUCTION_DEPLOY: IrreversibilityPattern = {
   id: 'production-deploy',
   description: 'Deploy to production environment',
   priority: 40,
-  match: (a) =>
-    matchesAny(a.action, ['deploy', 'release', 'rollout']) && isProduction(a),
+  match: (a) => isDeployVerb(an(a)) && isProduction(a),
   level: 'CRITICAL',
   irreversible: false, // rollback is possible but costly
   escalate: true,
-  explain: (a) => `Production deployment of '${a.target ?? 'service'}' — rollback is possible but requires manual intervention.`,
+  explain: (a) =>
+    `Production deployment of '${disp(a.target, 'service')}' \u2014 rollback is possible but requires manual intervention.`,
 }
 
 export const PATTERN_MERGE: IrreversibilityPattern = {
   id: 'merge',
   description: 'Merge branch or PR',
   priority: 41,
-  match: (a) => matchesAny(a.action, ['merge', 'merge_pr', 'squash_merge']),
+  match: (a) => stem(an(a).verbs, ['merge']),
   level: 'CAUTION',
   irreversible: false,
   escalate: false,
-  explain: (a) => `Merging '${a.target ?? 'branch'}' — history can be reverted but requires force-push.`,
+  explain: (a) =>
+    `Merging '${disp(a.target, 'branch')}' \u2014 history can be reverted but requires force-push.`,
 }
+
+const CHANGE_VERBS = ['update', 'delete', 'change', 'create', 'modify', 'set', 'remove', 'add', 'edit', 'patch', 'upsert', 'replace']
 
 export const PATTERN_DNS_CHANGE: IrreversibilityPattern = {
   id: 'dns-change',
-  description: 'DNS record modification',
+  description: 'DNS record or certificate modification',
   priority: 42,
-  match: (a) => matchesAny(a.action, ['update_dns', 'delete_dns', 'change_dns', 'dns_update']),
+  // HARDENING(F11): dns_record_update (noun-first) and certificate changes, which
+  // the README lists under Infrastructure, did not match.
+  match: (a) => {
+    const x = an(a)
+    return (
+      pair(x.set, CHANGE_VERBS, ['dns']) ||
+      pair(x.set, [...CHANGE_VERBS, 'revoke', 'rotate', 'renew'], ['certificate', 'certificates', 'cert', 'certs'])
+    )
+  },
   level: 'CRITICAL',
   irreversible: false,
   escalate: true,
-  explain: (a) => `DNS change for '${a.target ?? 'domain'}' — propagation delay makes rollback slow.`,
+  explain: (a) =>
+    `DNS/certificate change for '${disp(a.target, 'domain')}' \u2014 propagation delay makes rollback slow.`,
 }
+
+const SECRET_WORDS = ['key', 'keys', 'secret', 'secrets', 'token', 'tokens', 'credential', 'credentials', 'password', 'passwords', 'apikey']
 
 export const PATTERN_ROTATE_CREDENTIALS: IrreversibilityPattern = {
   id: 'rotate-credentials',
-  description: 'Rotate API keys or secrets',
+  description: 'Rotate or revoke API keys, secrets or access',
   priority: 43,
-  match: (a) =>
-    matchesAny(a.action, ['rotate_key', 'rotate_secret', 'revoke_key', 'regenerate_secret']),
+  // HARDENING(F11): revoke_api_key / rotate_api_key / reset_password / bare revoke.
+  match: (a) => {
+    const x = an(a)
+    return (
+      pair(x.set, ['rotate', 'revoke', 'regenerate', 'reset', 'roll', 'invalidate', 'expire'], SECRET_WORDS) ||
+      x.set.has('revoke')
+    )
+  },
   level: 'CRITICAL',
   irreversible: true,
   escalate: true,
-  explain: (a) => `Rotating credentials for '${a.target ?? 'service'}' — existing integrations using old key will break immediately.`,
+  explain: (a) =>
+    `Rotating credentials for '${disp(a.target, 'service')}' \u2014 existing integrations using old key will break immediately.`,
+}
+
+export const PATTERN_INFRA_DISRUPTION: IrreversibilityPattern = {
+  id: 'infra-disruption',
+  description: 'Stop, restart or scale down running infrastructure',
+  priority: 44,
+  match: (a) => {
+    const x = an(a)
+    return (
+      any(x.set, ['shutdown', 'reboot', 'restart', 'poweroff', 'halt']) ||
+      pair(x.set, ['stop', 'pause', 'suspend'], ['instance', 'instances', 'server', 'servers', 'service', 'services', 'cluster', 'vm', 'node', 'nodes', 'database', 'db', 'container', 'pod', 'pods']) ||
+      seq(x.tokens, S('shut scale'), S('down'))
+    )
+  },
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) =>
+    `Stopping or restarting '${disp(a.target, 'service')}' interrupts whoever depends on it.`,
+}
+
+// HARDENING(F08): a deploy with no (or an unrecognised) environment was SAFE.
+export const PATTERN_DEPLOY: IrreversibilityPattern = {
+  id: 'deploy',
+  description: 'Deploy or release outside a recognised production environment',
+  priority: 45,
+  match: (a) => isDeployVerb(an(a)),
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) =>
+    `Deployment of '${disp(a.target, 'service')}' \u2014 environment not identified as production.`,
 }
 
 // ─── Access Control ───────────────────────────────────────────────────────────
@@ -290,24 +829,79 @@ export const PATTERN_ACCOUNT_DELETION: IrreversibilityPattern = {
   id: 'account-deletion',
   description: 'Delete or deactivate user account',
   priority: 50,
-  match: (a) =>
-    matchesAny(a.action, ['delete_account', 'deactivate_account', 'terminate_account', 'ban_user']),
+  // HARDENING(F05,F14): close_account was SAFE ("count" inside "account") and
+  // delete_account was shadowed by single-delete.
+  match: (a) => {
+    const x = an(a)
+    return (
+      pair(x.set, ['delete', 'deactivate', 'terminate', 'close', 'suspend', 'disable', 'remove'], ['account', 'accounts']) ||
+      pair(x.set, ['ban', 'delete', 'deactivate', 'suspend', 'terminate', 'forget'], ['user', 'users'])
+    )
+  },
   level: 'CRITICAL',
   irreversible: false,
   escalate: true,
-  explain: (a) => `Account action on '${a.target ?? 'user'}' — access loss is immediate.`,
+  explain: (a) => `Account action on '${disp(a.target, 'user')}' \u2014 access loss is immediate.`,
 }
 
 export const PATTERN_PERMISSION_ELEVATION: IrreversibilityPattern = {
   id: 'permission-elevation',
   description: 'Elevate permissions or grant admin access',
   priority: 51,
-  match: (a) =>
-    matchesAny(a.action, ['grant_admin', 'elevate_permissions', 'make_admin', 'add_role']),
+  match: (a) => {
+    const x = an(a)
+    return (
+      pair(x.set, ['grant', 'elevate', 'escalate', 'make', 'add', 'assign', 'promote', 'set', 'give'], ['admin', 'administrator', 'root', 'superuser', 'owner']) ||
+      pair(x.set, ['add', 'assign', 'grant', 'change', 'set', 'update'], ['role', 'roles', 'permission', 'permissions', 'privilege', 'privileges', 'acl']) ||
+      any(x.set, ['grant', 'elevate', 'sudo', 'chmod', 'chown', 'impersonate'])
+    )
+  },
   level: 'CRITICAL',
   irreversible: false,
   escalate: true,
-  explain: (a) => `Permission elevation for '${a.target ?? 'user'}' — widens blast radius of future actions.`,
+  explain: (a) =>
+    `Permission elevation for '${disp(a.target, 'user')}' \u2014 widens blast radius of future actions.`,
+}
+
+// HARDENING(F11): switching off the controls that would catch the next action.
+export const PATTERN_SECURITY_CONTROL: IrreversibilityPattern = {
+  id: 'security-control-disable',
+  description: 'Disable a security, audit or backup control',
+  priority: 52,
+  match: (a) =>
+    pair(
+      an(a).set,
+      ['disable', 'remove', 'bypass', 'skip', 'delete', 'stop', 'pause', 'deactivate', 'off'],
+      ['mfa', '2fa', 'auth', 'authentication', 'firewall', 'waf', 'logging', 'audit', 'auditlog', 'backup', 'backups', 'monitoring', 'alerts', 'encryption', 'protection', 'guardrail', 'guardrails', 'validator', 'validation', 'verification']
+    ),
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) =>
+    `Disabling a safety control on '${disp(a.target, 'system')}' removes the check on every later action.`,
+}
+
+// ─── Opaque Executors ─────────────────────────────────────────────────────────
+
+// HARDENING(F01): a generic executor is never SAFE by name alone; classify()
+// then inspects its payload and raises to CRITICAL when that is destructive.
+export const PATTERN_GENERIC_EXECUTOR: IrreversibilityPattern = {
+  id: 'generic-executor',
+  description: 'Generic code / shell / SQL / HTTP executor',
+  priority: 80,
+  // "get_code" / "list_commands" are reads of a noun; they stay with the read
+  // pattern, and classify() still inspects their payload.
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    for (const t of x.tokens) if (EXECUTORS.has(t) && !READ_VERBS.has(t)) return true
+    return false
+  },
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) =>
+    `'${disp(a.action, 'executor')}' runs caller-supplied code or commands \u2014 its effect depends on the payload, not the name.`,
 }
 
 // ─── Safe Reads ───────────────────────────────────────────────────────────────
@@ -316,17 +910,13 @@ export const PATTERN_READ: IrreversibilityPattern = {
   id: 'read',
   description: 'Read-only operations',
   priority: 90,
-  match: (a) =>
-    matchesAny(a.action, [
-      'read', 'get', 'fetch', 'list', 'query', 'select', 'describe',
-      'show', 'inspect', 'view', 'search', 'find', 'count', 'exists',
-      'check', 'ping', 'health', 'status', 'analyze', 'summarize',
-      'calculate', 'estimate', 'preview', 'explain', 'validate'
-    ]),
+  // HARDENING(F05): a read token is only believed when it leads the name (or
+  // closes a noun-first name) and no mutating token or conjunction accompanies it.
+  match: (a) => isRead(an(a)),
   level: 'SAFE',
   irreversible: false,
   escalate: false,
-  explain: () => 'Read-only operation — no state change.',
+  explain: () => 'Read-only operation \u2014 no state change.',
 }
 
 // ─── Pattern Registry ─────────────────────────────────────────────────────────
@@ -345,11 +935,12 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_PURGE_ALL,
   PATTERN_DROP_PRODUCTION_DB,
   // Data destruction
+  PATTERN_DROP_DATABASE,
   PATTERN_BULK_DELETE,
   PATTERN_DROP_TABLE,
   PATTERN_TRUNCATE,
   PATTERN_FILE_DELETE,
-  PATTERN_SINGLE_DELETE,
+  PATTERN_SCHEMA_CHANGE,
   // Communications
   PATTERN_MASS_EMAIL,
   PATTERN_SINGLE_EMAIL,
@@ -361,14 +952,66 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_TRANSFER,
   PATTERN_SUBSCRIPTION_CHANGE,
   PATTERN_REFUND,
+  PATTERN_SIGNATURE,
+  PATTERN_COMMITMENT,
+  PATTERN_MESSAGE_SEND,
   // Infrastructure
   PATTERN_PRODUCTION_DEPLOY,
   PATTERN_MERGE,
   PATTERN_DNS_CHANGE,
   PATTERN_ROTATE_CREDENTIALS,
+  PATTERN_INFRA_DISRUPTION,
+  PATTERN_DEPLOY,
   // Access control
   PATTERN_ACCOUNT_DELETION,
   PATTERN_PERMISSION_ELEVATION,
+  PATTERN_SECURITY_CONTROL,
+  // Generic destruction and single deletes
+  PATTERN_DESTRUCTIVE_VERB,
+  PATTERN_SINGLE_DELETE,
+  // Opaque executors
+  PATTERN_GENERIC_EXECUTOR,
   // Safe reads
   PATTERN_READ,
 ].sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
+
+/** Identity set of the built-in pattern objects. */
+export const BUILTIN: ReadonlySet<IrreversibilityPattern> = new Set(defaultPatterns)
+
+// HARDENING(F20): additive result fields promised by the Chayyot reference.
+// [toolRiskCategory, rollbackPath] per built-in pattern id.
+export const PATTERN_META: Record<string, readonly [category: string, rollbackPath: string | null]> = {
+  'purge-all': ['DATA_DESTRUCTION', null],
+  'drop-production-db': ['DATA_DESTRUCTION', null],
+  'drop-database': ['DATA_DESTRUCTION', null],
+  'bulk-delete': ['DATA_DESTRUCTION', null],
+  'drop-table': ['DATA_DESTRUCTION', null],
+  'truncate': ['DATA_DESTRUCTION', null],
+  'file-delete': ['DATA_DESTRUCTION', null],
+  'destructive-verb': ['DATA_DESTRUCTION', null],
+  'single-delete': ['DATA_DESTRUCTION', 'restore from soft-delete or backup'],
+  'schema-change': ['SCHEMA_CHANGE', 'apply the down-migration'],
+  'mass-email': ['COMMUNICATION', null],
+  'single-email': ['COMMUNICATION', null],
+  'sms-broadcast': ['COMMUNICATION', null],
+  'publish': ['COMMUNICATION', 'unpublish (already seen by audience)'],
+  'webhook-fire': ['COMMUNICATION', null],
+  'message-send': ['COMMUNICATION', null],
+  'charge': ['FINANCIAL', 'manual refund'],
+  'transfer': ['FINANCIAL', null],
+  'subscription-change': ['FINANCIAL', 're-subscribe the account'],
+  'refund': ['FINANCIAL', null],
+  'signature': ['EXTERNAL_COMMITMENT', null],
+  'commitment': ['EXTERNAL_COMMITMENT', null],
+  'production-deploy': ['INFRASTRUCTURE', 'redeploy the previous release'],
+  'deploy': ['INFRASTRUCTURE', 'redeploy the previous release'],
+  'merge': ['INFRASTRUCTURE', 'revert the merge commit'],
+  'dns-change': ['INFRASTRUCTURE', 'restore the previous record (propagation delay)'],
+  'rotate-credentials': ['ACCESS_CONTROL', null],
+  'infra-disruption': ['INFRASTRUCTURE', 'start the resource again'],
+  'account-deletion': ['ACCESS_CONTROL', 'reactivate the account'],
+  'permission-elevation': ['ACCESS_CONTROL', 'revoke the granted permission'],
+  'security-control-disable': ['ACCESS_CONTROL', 're-enable the control'],
+  'generic-executor': ['CODE_EXECUTION', null],
+  'read': ['READ', 'none required (no state change)'],
+}
