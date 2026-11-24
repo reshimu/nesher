@@ -299,6 +299,17 @@ describe('review round 2', () => {
     expect(run({ action: 'save_note', command: 'a '.repeat(600_000) }).matchedPattern).toBe('payload-uninspectable')
   })
 
+  it('R-FP5 honest names in other scripts and emoji are not obfuscation', () => {
+    for (const action of ['検索API', '天気API取得', 'получитьJSON', 'get_μs_latency', 'list_Ωmega_items', 'read_file_👩‍💻', 'read_❤️_file']) {
+      const r = below({ action, target: 'x' }, 'CRITICAL')
+      expect(r.explanation).not.toMatch(/mixed-script/)
+    }
+    // look-alike letters mixed into a Latin word, and invisible characters, still are
+    for (const action of ['dеlete_records', 'deletе', 'delete​_users', 'read‍_file']) {
+      atLeast({ action, target: 'x' }, 'CRITICAL')
+    }
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

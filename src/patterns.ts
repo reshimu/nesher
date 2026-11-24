@@ -39,7 +39,7 @@ const CONFUSABLES: Map<string, string> = (() => {
 })()
 const CONFUSABLE_RE = new RegExp(`[${[...CONFUSABLES.keys()].join('')}]`, 'g')
 const LATIN_RE = /\p{Script=Latin}/u
-const NON_LATIN_LETTER_RE = /(?!\p{Script=Latin})\p{L}/u
+const NON_LATIN_LETTERS_RE = /(?!\p{Script=Latin})\p{L}/gu
 
 export interface NormalisedText {
   /** NFKD, invisibles and marks removed, confusables folded to Latin. */
@@ -54,10 +54,15 @@ export const normText = (value: unknown): NormalisedText => {
   const nfkd = String(value).normalize('NFKD')
   const visible = nfkd.replace(INVISIBLE_RE, '')
   const stripped = visible.replace(/\p{M}+/gu, '')
+  // HARDENING(R-FP5): a zero-width joiner inside an emoji sequence and a VS16
+  // after an emoji (👩‍💻, ❤️) are how emoji are spelled, not evasion.
+  const emoji = nfkd
+    .replace(/(\p{Extended_Pictographic})️/gu, '$1')
+    .replace(/(\p{Extended_Pictographic}[\u{1F3FB}-\u{1F3FF}]?)‍(?=\p{Extended_Pictographic})/gu, '$1')
   return {
     text: stripped.replace(CONFUSABLE_RE, (c) => CONFUSABLES.get(c) ?? c),
     stripped,
-    hadInvisible: visible.length !== nfkd.length,
+    hadInvisible: emoji.replace(INVISIBLE_RE, '').length !== emoji.length,
   }
 }
 
@@ -294,8 +299,13 @@ export const analyze = (a: unknown): Analysis => {
   const targetTokens = tokenize(normText(targetText(a).slice(0, MAX_TARGET_LEN)).text)
   const c = ctxOf(a)
   let mixed = false
+  // HARDENING(R-FP5): only a Latin token whose other letters are all look-alikes
+  // from the confusables table (dеlete with a Cyrillic е) is an evasion; 検索API,
+  // получитьJSON and get_μs_latency are honest names in other scripts.
   for (const tok of norm.stripped.split(/[^\p{L}\p{N}]+/u)) {
-    if (LATIN_RE.test(tok) && NON_LATIN_LETTER_RE.test(tok)) {
+    if (!LATIN_RE.test(tok)) continue
+    const foreign = tok.match(NON_LATIN_LETTERS_RE)
+    if (foreign && foreign.every((ch) => CONFUSABLES.has(ch))) {
       mixed = true
       break
     }

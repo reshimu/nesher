@@ -170,8 +170,10 @@ const nesher = new Nesher({
   `drop_table` are the same action; `confirm_order` no longer matches `rm` and
   `close_account` no longer matches the read verb `count`. Names are NFKD-normalised,
   combining marks and zero-width characters are stripped, common Cyrillic/Greek
-  look-alikes are folded, and a name that mixes scripts or contained invisible
-  characters is CRITICAL.
+  look-alikes are folded, and a name with invisible characters, or with a Latin
+  word whose other letters are all look-alikes (`dеlete` with a Cyrillic `е`), is CRITICAL.
+  Honest names in other scripts (`検索API`, `получитьJSON`, `get_μs_latency`) and emoji
+  sequences (zero-width joiner, VS16) are not.
 - **Payloads are inspected.** For generic executors (`execute_sql`, `run_shell`,
   `bash`, `http_request`, ...) every string in `target`, extra arguments and
   `context` is scanned for destructive SQL, shell, CLI and HTTP operations. An
