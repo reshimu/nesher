@@ -270,6 +270,20 @@ describe('review round 2', () => {
     is({ action: 'list_archived_items', target: 'x' }, 'SAFE')
   })
 
+  it('R-F6 blast radius is read from top-level arguments and split recipient strings', () => {
+    const many = Array.from({ length: 200 }, (_, i) => `u${i}@x.com`)
+    expect(is({ action: 'send_email', to: many, subject: 'hi' }, 'CRITICAL').matchedPattern).toBe('mass-email')
+    expect(is({ action: 'send_email', to: many.join(','), subject: 'hi' }, 'CRITICAL').estimatedBlastRadius).toBe(200)
+    for (const sep of ['\n', ' ', ';', ', ']) {
+      expect(is({ action: 'send_email', context: { recipients: many.join(sep) } }, 'CRITICAL').matchedPattern).toBe('mass-email')
+    }
+    expect(is({ action: 'delete_records', recordIds: many }, 'CRITICAL').matchedPattern).toBe('bulk-delete')
+    expect(is({ action: 'delete_records', ids: many }, 'CRITICAL').estimatedBlastRadius).toBe(200)
+    expect(is({ action: 'send_email', context: { to_addresses: many } }, 'CRITICAL').matchedPattern).toBe('mass-email')
+    expect(is({ action: 'send_email', cc: many.slice(0, 2) }, 'CRITICAL').matchedPattern).toBe('mass-email')
+    is({ action: 'send_email', to: 'bob@x.com', subject: 'Re: lunch' }, 'CAUTION')
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

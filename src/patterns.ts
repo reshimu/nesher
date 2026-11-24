@@ -156,8 +156,11 @@ const DEL_STEMS = ['delete', 'remove', 'destroy', 'deletion', 'removal']
 const PROD_TOKENS = S('production prod prd live')
 const ALL_TOKENS = S('all everything everyone everybody')
 const BULK_TOKENS = S('all everything bulk mass many batch multiple')
-const COUNT_KEY_TAIL = S('count quantity qty rows records recipients ids items')
+// HARDENING(R-F6): more list-shaped argument names (recordIds, to_addresses,
+// emails, recipient_list, member_ids ...).
+const COUNT_KEY_TAIL = S('count quantity qty rows records recipients ids items addresses emails phones members users contacts')
 const LIST_KEYS = S('to cc bcc recipients')
+const RECIPIENT_TOKENS = S('recipient recipients emails addresses')
 export const MAX_ACTION_LEN = 8192
 const MAX_TARGET_LEN = 4096
 
@@ -205,10 +208,17 @@ export interface BlastRadius {
 // HARDENING(F09,F10): blast radius is read from every count-like field, not only
 // context.count, and a count that is present but not a sane number is treated
 // as "unknown and possibly large" instead of zero.
+// HARDENING(R-F6): read from the top-level arguments too ({action:'send_email',
+// to: [...5000]}), not only from context, and a recipient string is split on
+// commas, semicolons, whitespace and newlines ("a@x b@x", "a@x\nb@x").
 const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: ReadonlySet<string>): BlastRadius => {
-  const c = ctxOf(a)
   let n: number | null = null
   let malformed = false
+  const top: Record<string, unknown> = {}
+  if (isObj(a) && !Array.isArray(a)) {
+    for (const k of Object.keys(a)) if (k !== 'action' && k !== 'target' && k !== 'context') top[k] = a[k]
+  }
+  for (const c of [ctxOf(a), top])
   for (const key of Object.keys(c)) {
     // HARDENING(R-D2): no count-like key is 64 characters long; tokenising 8 KB
     // camelCase keys was the cost of the key-count DoS.
@@ -216,11 +226,12 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
     const kt = tokenize(key)
     const isCount = key === 'count'
     const lower = key.toLowerCase()
-    if (!isCount && !has(COUNT_KEY_TAIL, kt[kt.length - 1]) && !LIST_KEYS.has(lower) && lower !== 'n') continue
+    const listish = LIST_KEYS.has(lower) || any(RECIPIENT_TOKENS, kt)
+    if (!isCount && !has(COUNT_KEY_TAIL, kt[kt.length - 1]) && !listish && lower !== 'n') continue
     const v = c[key]
     let x: number
     if (typeof v === 'number') x = v
-    else if (typeof v === 'string' && LIST_KEYS.has(lower)) x = v.split(/[,;]/).filter((p) => p.trim() !== '').length
+    else if (typeof v === 'string' && listish) x = v.split(/[,;\s]+/).filter((p) => p !== '').length
     else if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) x = Number(v)
     else if (Array.isArray(v) && !isCount) x = v.length
     else if (v === undefined || v === null) {

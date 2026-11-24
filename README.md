@@ -266,7 +266,8 @@ interface ActionInput {
   context?: {
     environment?: string   // 'production' | 'staging' | 'development'
     count?: number         // Affected record count (also read: recipient_count,
-                           // recipients[], to/cc/bcc, *_count, ids, rows, ...)
+                           // recipients[], to/cc/bcc, *_count, ids, rows, ...;
+                           // top-level arguments are read the same way)
     reversible?: boolean   // Caller-asserted; ignored unless trustCallerContext
     dryRun?: boolean       // Caller-asserted; ignored unless trustCallerContext
     [key: string]: unknown
