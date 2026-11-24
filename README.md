@@ -165,7 +165,10 @@ const nesher = new Nesher({
     // What production elevation raises. 'named' (default): only verdicts a
     // pattern or a payload finding named. 'all': every SAFE / CAUTION verdict
     // (the 0.2.0 behaviour).
-    productionElevation: 'named'
+    productionElevation: 'named',
+    // Argument names that carry prose for tools that are not executors (not
+    // scanned as code). false scans everything (the 0.2.0 behaviour).
+    proseKeys: ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
   }
 })
 ```
@@ -219,10 +222,13 @@ the 0.2.0 behaviour.
   (`1=1`, `true`, `id > 0`, `OR 1=1`, `x = x`, `id IS NOT NULL`), CRITICAL. `request` and `code` no longer
   make a tool an executor (`create_pull_request`), pandas `df.drop(...)` and Python
   `del x[k]` are not destructive (`.drop(` / `.remove(` count on a Mongo `db.` chain). Other non-read actions have
-  their `target` and extra top-level arguments scanned for unambiguous SQL/shell
-  destruction, so free text such as a ticket title reading "DROP TABLE" is
-  reported as CRITICAL; put free text under a non-code `context` key (`title`, `body`,
-  not `command` / `sql` / `query` / `script` / `input` / `payload` / `params`) to avoid that.
+  their `target`, extra top-level arguments and code-carrying `context` values scanned
+  for unambiguous SQL/shell destruction. Arguments named like prose
+  (`thresholds.proseKeys`, default `title`, `body`, `description`, `text`, `message`, `comment`, `summary`, `content`, `subject`, `note`, `notes`)
+  are data for these tools, so a ticket titled "DROP TABLE" is not CRITICAL;
+  `proseKeys: false` scans them as well (the 0.2.0 behaviour). Executors, and
+  code-carrying keys (`command` / `cmd` / `sql` / `query` / `script` / `code` / `shell` / `exec`, ...)
+  of any tool, are always scanned.
 - **Code-carrying arguments are scanned whatever the tool is called.** A read-named
   tool (`get_shell`, `list_files`, `preview_command`, `check`, `validate`) has the values of its
   `command` / `cmd` / `sql` / `query` / `script` / `code` / `shell` / `exec` (and similar) arguments

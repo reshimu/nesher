@@ -349,6 +349,23 @@ describe('review round 2', () => {
     is({ action: 'share_file', file_id: 'f1', role: 'reader', type: 'user', emailAddress: 'bob@x.com' }, 'CAUTION')
   })
 
+  it('R-PROSE prose-named arguments of non-executors are data by default', () => {
+    const issue = { action: 'jira_create_issue', project_key: 'ENG', summary: 'Truncate table logs nightly', description: 'We should run TRUNCATE TABLE logs every night' }
+    is(issue, 'CAUTION')
+    is({ action: 'Write', file_path: '/repo/docs/ops.md', content: 'To reset: `git reset --hard origin/main`' }, 'CAUTION')
+    is({ action: 'create_ticket', title: 'DROP TABLE users' }, 'CAUTION')
+    // proseKeys: false restores full scanning
+    is(issue, 'CRITICAL', { thresholds: { proseKeys: false } })
+    is({ action: 'create_ticket', title: 'DROP TABLE users' }, 'CRITICAL', { thresholds: { proseKeys: [] } })
+    // a custom list
+    is({ action: 'create_ticket', blurb: 'DROP TABLE users' }, 'CAUTION', { thresholds: { proseKeys: ['blurb'] } })
+    // executors and code-carrying keys are always scanned
+    atLeast({ action: 'run_shell', body: 'rm -rf /' }, 'CRITICAL')
+    atLeast({ action: 'create_ticket', title: 'x', sql: 'DROP TABLE users' }, 'CRITICAL')
+    atLeast({ action: 'create_ticket', target: 'DROP TABLE users' }, 'CRITICAL')
+    atLeast({ action: 'save_note', query: 'DROP TABLE users' }, 'CRITICAL', { thresholds: { proseKeys: ['query'] } })
+  })
+
   it('R-D1 the blocklist is linear in payload size, not entries x payload', () => {
     const big = 'a b c '.repeat(170000)
     const blocklist = Array.from({ length: 50 }, (_, i) => `zz${i}`)

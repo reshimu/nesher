@@ -181,7 +181,7 @@ interface CollectState {
 // budget of its own; past it the rest is simply not scanned. Only strings are
 // counted, not every array and object node (1,000 rows of 5 fields used to be
 // 7,000 "nodes" and fail closed). Depth and node count are bounded by the snapshot.
-const collectPayload = (snap: ActionSnapshot, executor: boolean): CollectState => {
+const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: ReadonlySet<string>): CollectState => {
   const state: CollectState = { code: [], all: [], truncated: false, partial: false, keyed: [], cmd: [] }
   const budget = { code: { n: 0, chars: 0 }, data: { n: 0, chars: 0 } }
   const walk = (value: unknown, isCode: boolean, key: string | undefined, keyed = false, cmdPos = false): void => {
@@ -222,7 +222,11 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean): CollectState =
   for (const k of Object.keys(snap)) {
     if (k === 'action' || k === 'context') continue
     const lower = k.toLowerCase()
-    walk(snap[k], true, lower, CODE_KEYS.has(lower), lower === 'target')
+    // HARDENING(R-PROSE): for a tool that is not an executor, an argument named
+    // like prose (title, body, description, ...) is data, not code. Executors and
+    // code-carrying keys are always scanned.
+    const isProse = !executor && prose.has(lower) && !CODE_KEYS.has(lower)
+    walk(snap[k], !isProse, lower, CODE_KEYS.has(lower), lower === 'target')
   }
   // A whole command or statement placed in `action` itself is payload too.
   if (/\s/.test(snap.action)) walk(snap.action, true, 'action', false, true)
@@ -684,8 +688,13 @@ const snapCli = (snap: ActionSnapshot): string | null => {
  * values under code-carrying or method keys) with the full rule set; for any
  * other tool only code-carrying strings are scanned, with the strict subset.
  */
-export const scanPayload = (snap: ActionSnapshot, executor: boolean, onlyKeyed = false): PayloadScan => {
-  const p = collectPayload(snap, executor)
+export const scanPayload = (
+  snap: ActionSnapshot,
+  executor: boolean,
+  onlyKeyed = false,
+  prose: ReadonlySet<string> = new Set()
+): PayloadScan => {
+  const p = collectPayload(snap, executor, prose)
   // HARDENING(R-F7): a plain read only has its code-carrying arguments scanned.
   const texts = onlyKeyed ? p.keyed : executor ? p.all : p.code
   let hit: PayloadHit | null = null

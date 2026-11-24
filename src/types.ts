@@ -296,6 +296,18 @@ export interface ThresholdConfig {
    * payload and an unknown non-write action (the 0.2.0 behaviour).
    */
   productionElevation?: 'all' | 'named'
+
+  /**
+   * HARDENING(R-PROSE, additive). Argument names (top level and context) whose
+   * string values are prose for a tool that is NOT an executor, so they are not
+   * scanned as code (a ticket body that says "we should TRUNCATE TABLE logs").
+   * Executors, and code-carrying keys (command, cmd, sql, query, script, code,
+   * shell, exec, ...) on any tool, are always scanned.
+   * Default: ['title', 'body', 'description', 'text', 'message', 'comment',
+   * 'summary', 'content', 'subject', 'note', 'notes']. false: scan everything
+   * (the 0.2.0 behaviour).
+   */
+  proseKeys?: string[] | false
 }
 
 export interface NesherConfig {

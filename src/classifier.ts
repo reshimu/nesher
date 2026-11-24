@@ -57,6 +57,9 @@ const elevateLevel = (level: RiskLevel): RiskLevel => {
   }
 }
 
+/** HARDENING(R-PROSE): default thresholds.proseKeys. */
+export const DEFAULT_PROSE_KEYS: readonly string[] = ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
+
 // ─── Default Thresholds ───────────────────────────────────────────────────────
 
 interface ResolvedThresholds {
@@ -68,6 +71,7 @@ interface ResolvedThresholds {
   deleteWithoutCountLevel: RiskLevel
   environment: string | undefined
   productionElevation: 'all' | 'named'
+  proseKeys: ReadonlySet<string>
 }
 
 const DEFAULT_THRESHOLDS: ResolvedThresholds = {
@@ -85,6 +89,9 @@ const DEFAULT_THRESHOLDS: ResolvedThresholds = {
   // HARDENING(R-FP2): owner decision - elevate only what a built-in pattern or a
   // payload finding named. 'all' is the 0.2.0 behaviour.
   productionElevation: 'named',
+  // HARDENING(R-PROSE): owner decision - these argument names carry prose for a
+  // tool that is not an executor (a ticket body that mentions DROP TABLE).
+  proseKeys: new Set(DEFAULT_PROSE_KEYS),
 }
 
 // HARDENING(F15): thresholds are validated instead of spread blindly -
@@ -111,6 +118,12 @@ const resolveThresholds = (t: unknown): ResolvedThresholds => {
       : DEFAULT_THRESHOLDS.deleteWithoutCountLevel,
     environment: typeof o.environment === 'string' && o.environment.trim() !== '' ? o.environment : undefined,
     productionElevation: o.productionElevation === 'all' ? 'all' : 'named',
+    proseKeys:
+      o.proseKeys === false
+        ? new Set<string>()
+        : Array.isArray(o.proseKeys)
+          ? new Set(o.proseKeys.filter((k): k is string => typeof k === 'string').map((k) => k.toLowerCase()))
+          : DEFAULT_THRESHOLDS.proseKeys,
   }
 }
 
@@ -250,7 +263,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   let payload: PayloadScan | undefined
   const getPayload = (): PayloadScan => {
     if (payload) return payload
-    payload = scanPayload(snap, x.executor)
+    payload = scanPayload(snap, x.executor, false, thresholds.proseKeys)
     // HARDENING(R-D2): a snapshot cut short where a command could hide is uninspectable.
     if (built.hardTruncated || built.partialCode || (x.executor && built.partialData)) payload.truncated = true
     return payload
@@ -410,7 +423,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   let readOnlyPayload = false
   const plainRead = patternId === 'read' && !any(x.set, SCANNED_READ_TOKENS)
   {
-    const scanned = plainRead ? (payload ?? scanPayload(snap, x.executor, true)) : getPayload()
+    const scanned = plainRead ? (payload ?? scanPayload(snap, x.executor, true, thresholds.proseKeys)) : getPayload()
     const p = plainRead ? { ...scanned, hit: scanned.keyedHit, truncated: false, readonly: false } : scanned
     if (p.truncated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
       level = 'CRITICAL'
