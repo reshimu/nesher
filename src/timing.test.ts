@@ -50,6 +50,32 @@ describe.skipIf(!existsSync(dist))('DoS timing (R-T1, child process)', () => {
     expect(t.classifyTop).toBeLessThan(t.keysTop! + 150)
   })
 
+  it('R3-N6 an unclosed quote followed by escaped quotes is linear: 1 MB in under 200 ms', () => {
+    const t = measure(`
+      const BS = String.fromCharCode(92)
+      const s = '"' + (BS + '"').repeat(500 * 1024)
+      time('issue', () => classify({ action: 'create_issue', target: s }))
+      time('http', () => classify({ action: 'http_request', url: 'https://x', body: s }))
+      time('bash', () => classify({ action: 'Bash', command: s }))
+      time('sql', () => classify({ action: 'execute_sql', query: s }))
+      time('sqlE', () => classify({ action: 'execute_sql', query: "E'" + (BS + "'").repeat(500 * 1024) }))
+    `)
+    for (const [k, ms] of Object.entries(t)) expect(ms, k).toBeLessThan(200)
+  })
+
+  it('R3-N7 a 1M-key object shared 100 times costs one enumeration, and fails closed', () => {
+    const t = measure(`
+      const big = {}; for (let i = 0; i < 1e6; i++) big['k' + i] = 'v'
+      time('keys', () => Object.keys(big))
+      const body = []; for (let i = 0; i < 100; i++) body.push(big)
+      let level
+      time('shared', () => { level = classify({ action: 'create_issue', body }).level })
+      out.critical = level === 'CRITICAL' ? 1 : 0
+    `)
+    expect(t.critical).toBe(1)
+    expect(t.shared).toBeLessThan(t.keys! + 150)
+  })
+
   it('pathological 200 KB inputs stay linear', () => {
     const t = measure(`
       const K = 200 * 1024
