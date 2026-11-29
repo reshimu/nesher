@@ -166,8 +166,10 @@ const nesher = new Nesher({
     // pattern or a payload finding named. 'all': every SAFE / CAUTION verdict
     // (the 0.2.0 behaviour).
     productionElevation: 'named',
-    // Argument names that carry prose for tools that are not executors (not
-    // scanned as code). false scans everything (the 0.2.0 behaviour).
+    // Argument names that carry prose (not scanned as code). Since review round 3
+    // they apply only to messaging / ticketing tools (send, reply, message, email,
+    // comment, ticket, issue, chat, slack, note, review, ...). false scans
+    // everything (the 0.2.0 behaviour).
     proseKeys: ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
   }
 })
@@ -189,6 +191,19 @@ opening a firewall to `0.0.0.0/0` or making a resource public / shared with anyo
 (`world-exposure`) are CRITICAL in every environment; other ref updates and firewall,
 visibility or sharing changes are named CAUTION. Set `productionElevation: 'all'` to restore
 the 0.2.0 behaviour.
+
+Since review round 3, three kinds of named verdict are not raised in production: a plain
+read (`get_order`, `read_file`, `list_deployments`) stays SAFE (a read that carries a
+statement or request, such as `query`, `fetch` or `http_get`, is still raised); a single
+email, message or reply to exactly one recipient (`send_reply {to: 'a@b.com'}`, a thread
+reply) stays CAUTION, while mass sends and broadcasts keep their own CRITICAL patterns;
+and a routine operations payload (`kubectl scale --replicas=6`, `git branch -d`,
+`CREATE TEMP TABLE`) stays CAUTION. Compensating controls switched off by an argument are
+CRITICAL everywhere: `private: false` / `public: true` / `allUsers` / `Principal: '*'`
+(`world-exposure-args`), an `admin` / `owner` permission, role or token scope (`admin-grant`),
+`enforce_admins: false`, MFA / encryption / logging / backups / retention off
+(`control-off`), and `desired_count: 0` / `replicas: 0` (`scale-to-zero`); changing a secret
+or environment variable (`set_env_var`, `update_secret`) is named CAUTION (`secret-change`).
 
 ### Hardening notes
 
@@ -218,6 +233,19 @@ the 0.2.0 behaviour.
   with the strict rules when it is another quoted argument, and not at all when it
   is a value inside a SQL statement (`WHERE bio = '(delete me)'`, `ILIKE '%drop table%'`). SQL rules
   apply to statements that start like SQL; `--` and `#` comments are ignored.
+  Since review round 3 a payload is split twice, by the quoting rules of each language.
+  As SQL, comments are removed in the same pass as quotes, and `$tag$` dollar quotes,
+  `E''` strings, MySQL backslash escapes, backtick identifiers and doubled quotes are
+  understood; the text is read once as PostgreSQL / standard SQL and once as MySQL, and when
+  the readings differ (or a quote is left open) both readings and every literal are scanned.
+  As shell, `\'` outside quotes is a literal character, `"..."` honours `\"`, `$'...'` honours
+  `\'`, and `#` at the start of a word is a comment. Whether a literal is "a value inside
+  SQL" is decided per command segment, and never for a literal after an interpreter word
+  (`sh -c`, `ssh`, `eval`, `su`, `sudo`, `xargs`, `find -exec`, `kubectl` / `docker exec`).
+  Interpreter-bound literals are always scanned on their own with the full rules; an
+  executor payload with more literals than can be scanned one by one fails closed. The
+  pattern of `grep` / `rg` / `jq`, the text of `echo` / `printf`, and the message of
+  `git commit -m` / `gh ... --title` / `git log --grep` are data (`"$(...)"` is still a command).
   `DELETE` / `UPDATE` with a specific `WHERE` is CAUTION; without one, or with a tautology
   (`1=1`, `true`, `id > 0`, `OR 1=1`, `x = x`, `id IS NOT NULL`), CRITICAL. `request` and `code` no longer
   make a tool an executor (`create_pull_request`), pandas `df.drop(...)` and Python
@@ -225,10 +253,25 @@ the 0.2.0 behaviour.
   their `target`, extra top-level arguments and code-carrying `context` values scanned
   for unambiguous SQL/shell destruction. Arguments named like prose
   (`thresholds.proseKeys`, default `title`, `body`, `description`, `text`, `message`, `comment`, `summary`, `content`, `subject`, `note`, `notes`)
-  are data for these tools, so a ticket titled "DROP TABLE" is not CRITICAL;
+  are data for messaging and ticketing tools only (a name carrying `send`, `reply`,
+  `message`, `email`, `mail`, `comment`, `ticket`, `issue`, `chat`, `slack`, `teams`, `sms`,
+  `dm`, `note`, `review`, `thread`, `discussion`, `memo`, `feedback`), so a ticket titled
+  "DROP TABLE" is not CRITICAL; every other tool has every argument scanned (since review
+  round 3; a file write whose content contains `rm -rf` or `git reset --hard` is CRITICAL).
   `proseKeys: false` scans them as well (the 0.2.0 behaviour). Executors, and
-  code-carrying keys (`command` / `cmd` / `sql` / `query` / `script` / `code` / `shell` / `exec`, ...)
-  of any tool, are always scanned.
+  code-carrying keys (`command` / `cmd` / `sql` / `query` / `script` / `code` / `shell` / `exec`,
+  anything containing `command` or `cmd`, `script` as a word, `line`, `run`, `keys`, ...)
+  of any tool, are always scanned. Tools that schedule, store or deploy code are executors
+  for scanning: names with `job`, `cron`, `workflow`, `pipeline`, `function`, `lambda`,
+  `procedure`, `trigger`, `webhook`, `automation`; `schedule`, `patch`, `dispatch`, `enqueue`
+  (unless the name is a messaging tool); `task` with `create` / `enqueue`; `code_tool`;
+  `type_text` / `browser_type` / `desktop_type`; and any write whose path is a CI, cron,
+  shell-startup, systemd or credentials file (`.github/workflows/`, `.gitlab-ci.yml`,
+  `Jenkinsfile`, `.circleci/`, `crontab`, `/etc/cron*`, `/var/spool/cron`, `.bashrc`,
+  `.profile`, `.zshrc`, systemd units, `.aws/credentials`, `.kube/config`, `.ssh/`).
+  A plain read named `search` / `find` / `lookup` / `explain` / `grep` (`web_search`,
+  `notion_search`, `explain_command`) is not scanned, and other plain reads do not scan
+  `query` / `q`, unless the name carries statements (`sql`, `cypher`, `db`, `execute`).
 - **Code-carrying arguments are scanned whatever the tool is called.** A read-named
   tool (`get_shell`, `list_files`, `preview_command`, `check`, `validate`) has the values of its
   `command` / `cmd` / `sql` / `query` / `script` / `code` / `shell` / `exec` (and similar) arguments
@@ -268,8 +311,10 @@ the 0.2.0 behaviour.
   Strings that can be commands (every string of an executor; the `target` and
   code-carrying arguments of any tool) share a fail-closed budget of 5,000 strings /
   1 MB. Plain data of other tools (a sheet grid, a list of records, a file body)
-  has its own budget; past it the rest is not scanned, and size alone never makes
-  such a call CRITICAL.
+  has its own budget of 20,000 strings / 4 MB (since review round 3); past it, a string
+  that would have been scanned makes the call CRITICAL `payload-uninspectable`, so filler
+  in front of a command cannot push it out of view. Each object is copied once however
+  often it is referenced, and enumerated keys count against the node budget.
 - **Known limits:** this is a lexical classifier. It cannot see through
   variables, encodings or stored procedures (`a=rm; $a -rf /`, `SELECT wipe()`),
   cannot verify a self-reported `count`, and judges a tool by its name when the
@@ -301,9 +346,11 @@ interface ActionInput {
   target?: string          // Object of the action
   context?: {
     environment?: string   // 'production' | 'staging' | 'development'
-    count?: number         // Affected record count (also read: recipient_count,
-                           // recipients[], to/cc/bcc, *_count, ids, rows, ...;
-                           // top-level arguments are read the same way)
+    count?: number         // Affected record count. Also read (round 3: only these):
+                           // ids / *_ids / *Ids, to / cc / bcc, recipients,
+                           // recipient_count, to_addresses; top-level arguments
+                           // are read the same way. stock_count, quantity, rows
+                           // and other *_count fields are data.
     reversible?: boolean   // Caller-asserted; ignored unless trustCallerContext
     dryRun?: boolean       // Caller-asserted; ignored unless trustCallerContext
     [key: string]: unknown
@@ -455,6 +502,67 @@ script 4.4 ms (2.6), first call in a fresh process ~8 ms on that run for both. A
 checked against 50 blocklist entries takes ~160 ms; an action with 1M keys costs one V8 key
 enumeration (~250–350 ms on its own) plus a few milliseconds, and is CRITICAL
 `payload-uninspectable`.
+
+Review round 3, same machine under load from other work, round-2 build and this build back to
+back: a 1 MB unclosed quote followed by escaped quotes (`'"' + '\\"' x n`) took more than 60 s and now
+takes 150-210 ms (about 100 ms unloaded); a 1M-key object referenced 100 times took 41 s and now
+costs one key enumeration (~360 ms) and is CRITICAL; the same object behind 4,000 keys timed out and
+now takes 55 ms. The other pathological 1 MB inputs (quotes, comments, pipes, semicolons, nested
+`sh -c`) stay within roughly 0.8-1.4x of round 2. Typical calls: p50 0.03-0.05 ms, p99 under 0.17 ms.
+
+---
+
+## Classifying MCP / function calls
+
+Pass the tool name as `action` and the call's arguments as top-level fields, and pin the
+environment from your own configuration:
+
+```ts
+classify({ ...args, action: toolName, context: { environment } }, { thresholds: { environment } })
+```
+
+Why not `target: JSON.stringify(args)`: NESHER reads argument names. Code-carrying keys
+(`command`, `sql`, `script`, ...) get the full rules, prose keys of messaging tools are data,
+`path` decides whether a write lands in a CI or startup file, `to` / `ids` / `count` give the
+blast radius, and `private: false`, `force: true` or `replicas: 0` name a verdict. One JSON
+string in `target` loses all of that: the whole call sits in command position, so a ticket
+body or a search query is read as a command, while flags and recipient lists become
+invisible; JSON escaping (`\"`, `\n`) changes the quoting the SQL and shell splitters
+rely on; and a large argument makes the single string exceed the command budget and fail
+closed. Spread `args` first so a tool argument named `action` cannot replace the tool
+name, and set `thresholds.environment` because `context.environment` comes from the agent
+being judged.
+
+---
+
+## Behaviour changes in review round 3
+
+All API changes are additive (no new options; new `matchedPattern` ids `world-exposure-args`,
+`admin-grant`, `control-off`, `scale-to-zero`, `secret-change`, `invalid-config`). Verdicts that change:
+
+- **Quoting:** SQL and shell payloads are split by each language's own quoting and comment
+  rules; dialect-ambiguous SQL fails closed. `SELECT $$'$$; DROP TABLE users; --'` and
+  `echo \'; find / -delete; echo \'` were CAUTION, now CRITICAL.
+- **Prose (owner decision):** `proseKeys` applies only to messaging / ticketing tools; code-storing
+  tools (`create_job`, `create_cron_job`, `trigger_workflow`, `update_function_code`,
+  `browser_type`, ...) and CI / startup-file writes are executors. A file write whose content
+  contains a destructive command is now CRITICAL.
+- **Production (owner decision):** plain reads stay SAFE, a message to exactly one recipient stays CAUTION,
+  routine operations payloads (non-zero scale, `git branch -d`, `CREATE TEMP TABLE`) stay CAUTION.
+- **Budgets:** skipped data that would have been scanned fails closed; interpreter-bound literals are
+  never folded into the joint scan; shared objects are copied once.
+- **Blast radius:** only `count`, ids and recipient lists; `mass-email` follows `bulkOperationThreshold`
+  (two recipients is a single send).
+- **Blocklist:** entries of four or more characters also match as a token prefix (`drop_database`
+  blocks `drop_databases`, `purge` blocks `purgecache` and `purgecss_build`).
+- **New CRITICAL forms:** `find <root> -delete`, recursive `chmod` / `chown` of a root path,
+  `kill -1`, `shutdown` / `reboot`, `crontab -r`, `userdel`, `iptables -F`, `unlink /path` in any
+  code-carrying argument; cloud CLI world exposure (`0.0.0.0/0`, `allUsers`, `public-read`),
+  audit logging off (`cloudtrail stop-logging`), owner / AdministratorAccess grants, KMS key
+  deletion, `--backup-retention-period 0`, scaling to zero.
+- **False positives removed:** search tools' queries, `stock_count`-style fields, quoted
+  `grep` / `echo` / `git commit -m` arguments, `kubectl rollout status`.
+- **Constructor:** `new Nesher(unreadableConfig)` no longer throws; the instance fails closed.
 
 ---
 

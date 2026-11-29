@@ -68,9 +68,10 @@ export interface ActionContext {
   /**
    * Free-form additional context for custom pattern matching.
    *
-   * HARDENING: `recipient_count`, `recipients`, `to`/`cc`/`bcc` and other
-   * `*_count` / `ids` / `rows` / `records` / `items` fields are read as blast
-   * radius alongside `count`. `reversible` and `dryRun` are caller-asserted and
+   * HARDENING: `recipient_count`, `recipients`, `to`/`cc`/`bcc` and `ids` /
+   * `*_ids` fields are read as blast radius alongside `count`.
+   * HARDENING(R3-N11): only those; `stock_count`, `quantity`, `rows` and other
+   * `*_count` fields are data. `reversible` and `dryRun` are caller-asserted and
    * are ignored unless `thresholds.trustCallerContext` is true.
    */
   [key: string]: unknown
@@ -118,6 +119,9 @@ export interface ClassificationResult {
    * 'payload-schema-change' | 'payload-shell-destructive' | 'payload-shell-write' |
    * 'payload-http-delete' | 'payload-http-write' | 'payload-uninspectable' |
    * 'obfuscated-action' | 'invalid-input' | 'pattern-error' | 'blocklist:<entry>'.
+   * HARDENING(R3): built-in ids added in review round 3: 'world-exposure-args' |
+   * 'admin-grant' | 'control-off' | 'scale-to-zero' | 'secret-change', and
+   * 'invalid-config' from a Nesher whose config could not be read.
    */
   matchedPattern: string | null
 
@@ -301,6 +305,12 @@ export interface ThresholdConfig {
    * HARDENING(R-FP2 prose, additive). Argument names (top level and context) whose
    * string values are prose for a tool that is NOT an executor, so they are not
    * scanned as code (a ticket body that says "we should TRUNCATE TABLE logs").
+   * HARDENING(R3-D3, owner decision): applies only to messaging / ticketing tools
+   * (a name with send, reply, message, email, mail, comment, ticket, issue, chat,
+   * slack, teams, sms, dm, note, review, thread, discussion, memo, feedback ...);
+   * every other tool has every argument scanned. Tools that schedule, store or
+   * deploy code (job, cron, workflow, function, lambda, webhook, ...) and writes to
+   * CI / startup / credentials files are executors.
    * Executors, and code-carrying keys (command, cmd, sql, query, script, code,
    * shell, exec, ...) on any tool, are always scanned.
    * Default: ['title', 'body', 'description', 'text', 'message', 'comment',
