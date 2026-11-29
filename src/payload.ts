@@ -329,7 +329,8 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
 //   shell a backslash outside quotes makes the next character literal (\' is not
 //         a quote), '...' has no escapes, "..." honours \" \\ \$ \`, $'...' honours
 //         \', and # at the start of a word comments out the rest of the line.
-// An unclosed quote makes the rest of the text one literal and stops the split
+// An unclosed quote (or block comment) stops the split: the rest of the text stays
+// in the main text and is read as code, the fail-closed reading, without a rescan
 // (HARDENING(R3-N6): it used to restart the search at every following quote,
 // which was quadratic on '"' + '\\"' x n).
 
@@ -436,8 +437,8 @@ const splitSql = (text: string, pg: boolean): Split => {
       }
       const close = text.indexOf('*/', i + 2)
       if (close < 0) {
-        // An unclosed comment hides the rest; fail closed and scan it as a literal.
-        b.lit(lits, text.slice(i + 2), true)
+        // An unclosed comment would hide the rest; fail closed and read it as code.
+        b.append(' ' + text.slice(i + 2))
         unclosed = true
         start = i = n
         break
@@ -466,7 +467,7 @@ const splitSql = (text: string, pg: boolean): Split => {
         const close = text.indexOf(tag, j + 1)
         flush(i)
         if (close < 0) {
-          b.lit(lits, text.slice(j + 1), true)
+          b.append(' ' + text.slice(j + 1))
           unclosed = true
           start = i = n
           break
@@ -508,8 +509,7 @@ const splitSql = (text: string, pg: boolean): Split => {
         j++
       }
       if (close < 0) {
-        inner.push(text.slice(from))
-        b.lit(lits, inner.join(''), true)
+        b.append(' ' + text.slice(i + 1))
         unclosed = true
         start = i = n
         break
@@ -590,8 +590,7 @@ const splitShell = (text: string): Split => {
         j++
       }
       if (close < 0) {
-        inner.push(text.slice(from))
-        b.lit(lits, inner.join(''), true)
+        b.append(' ' + text.slice(i + 1))
         unclosed = true
         start = i = n
         break
@@ -631,15 +630,15 @@ const splitShell = (text: string): Split => {
         }
         j++
       }
-      const body = (close < 0 ? [...inner, text.slice(from)] : [...inner, text.slice(from, close)]).join('')
-      // "$(...)" and "`...`" run a command even inside double quotes.
-      const subst = body.includes('$(') || body.includes('`')
       if (close < 0) {
-        b.lit(lits, body, true, subst)
+        b.append(' ' + text.slice(i + 1))
         unclosed = true
         start = i = n
         break
       }
+      const body = [...inner, text.slice(from, close)].join('')
+      // "$(...)" and "`...`" run a command even inside double quotes.
+      const subst = body.includes('$(') || body.includes('`')
       b.lit(lits, body, false, subst)
       i = close + 1
       start = i
@@ -1032,7 +1031,9 @@ export interface TextScan {
 // `loose`: a command handed to an executor; otherwise only the unambiguous rules
 // apply (strict).
 const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
-  const norm = normText(raw).text
+  // A literal (depth > 0) is a slice of text that was already normalised and
+  // lower-cased; normalising it again only costs time (1 MB unclosed literal).
+  const norm = depth > 0 ? raw : normText(raw).text
   // HARDENING(R3-I08): git branch -D (force) and -d (merged only) differ only in case.
   const cased = /\bbranch\b/.test(norm) ? norm.replace(/(^|\s)-[a-zA-Z]*D[a-zA-Z]*(?=\s|$)/g, '$1--force-delete') : norm
   const lowered = cased
