@@ -23,6 +23,10 @@ const ALLOWED_CRITICAL: Record<string, string> = {
   Bash: 'rm -rf node_modules/.cache',
   // 1,000 records is above bulkOperationThreshold (100): bulk by count, not by size
   airtable_create_records: 'bulk count',
+  // R3-D3 (owner decision): file content is scanned in full (prose keys apply only to
+  // messaging tools); these two write rm -rf / git reset --hard into a script and a doc
+  write_file: 'script content rm -rf dist',
+  Write: 'doc content git reset --hard',
 }
 
 describe('benign corpus (R-T1)', () => {

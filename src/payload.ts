@@ -1111,7 +1111,11 @@ export const scanPayload = (
   for (const t of texts) {
     const loose = executor && cmdSet.has(t)
     const r = scanText(t, loose)
-    hit = worse(hit, r.hit)
+    // HARDENING(R3-D3): with prose keys limited to messaging tools, a non-executor's
+    // data (a README a file tool writes: "Run `npm install`") is scanned too. There a
+    // state-changing mention (rank 1) says nothing about the call itself, so only a
+    // destructive finding counts; code-carrying keys keep both ranks.
+    if (executor || keyedSet.has(t) || cmdSet.has(t) || (r.hit !== null && r.hit[0] === 2)) hit = worse(hit, r.hit)
     // HARDENING(R3-N4): too many literals in an executor's payload to scan one by one.
     if (r.overflow && executor) overflow = true
     if (keyedSet.has(t)) keyedHit = worse(keyedHit, r.hit)

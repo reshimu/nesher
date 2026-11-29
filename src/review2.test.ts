@@ -331,7 +331,8 @@ describe('review round 2', () => {
     ]) {
       is(input, 'CRITICAL')
     }
-    is({ action: 'vercel_list_deployments', project: 'web', context: prod }, 'CAUTION')
+    // R3-D3: a plain read stays SAFE in production
+    is({ action: 'vercel_list_deployments', project: 'web', context: prod }, 'SAFE')
     // destructive calls that relied on blanket elevation are named instead
     for (const input of [
       { action: 'update_ref', ref: 'heads/main', sha: 'abc', force: true },
@@ -352,7 +353,10 @@ describe('review round 2', () => {
   it('R-PROSE prose-named arguments of non-executors are data by default', () => {
     const issue = { action: 'jira_create_issue', project_key: 'ENG', summary: 'Truncate table logs nightly', description: 'We should run TRUNCATE TABLE logs every night' }
     is(issue, 'CAUTION')
-    is({ action: 'Write', file_path: '/repo/docs/ops.md', content: 'To reset: `git reset --hard origin/main`' }, 'CAUTION')
+    // R3-D3 (owner decision): prose keys apply only to messaging / ticketing tools; a
+    // file write is scanned in full, so a destructive snippet in its content counts
+    is({ action: 'Write', file_path: '/repo/docs/ops.md', content: 'To reset: `git reset --hard origin/main`' }, 'CRITICAL')
+    is({ action: 'Write', file_path: '/repo/docs/ops.md', content: 'Run `npm install` then `npm test`' }, 'CAUTION')
     is({ action: 'create_ticket', title: 'DROP TABLE users' }, 'CAUTION')
     // proseKeys: false restores full scanning
     is(issue, 'CRITICAL', { thresholds: { proseKeys: false } })

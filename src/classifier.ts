@@ -59,6 +59,8 @@ const elevateLevel = (level: RiskLevel): RiskLevel => {
   }
 }
 
+const NO_PROSE: ReadonlySet<string> = new Set()
+
 /** HARDENING(R-FP2 prose): default thresholds.proseKeys. */
 export const DEFAULT_PROSE_KEYS: readonly string[] = ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
 
@@ -262,10 +264,13 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   if (thresholds.environment !== undefined) x.production = envIsProduction(thresholds.environment)
   ANALYSIS.set(snap, x)
   const ctx = ctxOf(snap)
+  // HARDENING(R3-D3, owner decision): prose keys apply only to messaging / ticketing
+  // tools (send, reply, message, email, comment, ticket, issue, chat, note, review ...).
+  const prose: ReadonlySet<string> = x.messaging && !x.executor ? thresholds.proseKeys : NO_PROSE
   let payload: PayloadScan | undefined
   const getPayload = (): PayloadScan => {
     if (payload) return payload
-    payload = scanPayload(snap, x.executor, false, thresholds.proseKeys)
+    payload = scanPayload(snap, x.executor, false, prose)
     // HARDENING(R-D2): a snapshot cut short where a command could hide is uninspectable.
     if (built.hardTruncated || built.partialCode || (x.executor && built.partialData)) payload.truncated = true
     return payload
@@ -425,7 +430,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   let readOnlyPayload = false
   const plainRead = patternId === 'read' && !any(x.set, SCANNED_READ_TOKENS)
   {
-    const scanned = plainRead ? (payload ?? scanPayload(snap, x.executor, true, thresholds.proseKeys)) : getPayload()
+    const scanned = plainRead ? (payload ?? scanPayload(snap, x.executor, true, prose)) : getPayload()
     const p = plainRead ? { ...scanned, hit: scanned.keyedHit, truncated: false, readonly: false } : scanned
     if (p.truncated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
       level = 'CRITICAL'
@@ -515,7 +520,17 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // go test ./...) and a heuristic write (create_issue, update_event) stay CAUTION
   // in production, where 'all' made a quarter of ordinary calls CRITICAL.
   const unnamed = patternId === null || patternId === 'generic-executor'
+  // HARDENING(R3-D3, owner decision): in production a plain read stays SAFE, and a
+  // single message or reply to exactly one recipient stays CAUTION (mass sends and
+  // broadcasts are matched by their own CRITICAL patterns and are unchanged).
+  const oneRecipient =
+    (patternId === 'single-email' || patternId === 'message-send') &&
+    !x.blast.all &&
+    !x.blast.malformed &&
+    (x.blast.recipients === 1 || (x.blast.recipients === null && x.blast.n === null && x.set.has('reply')))
   const skipProdElevation =
+    (patternId === 'read' && plainRead) ||
+    oneRecipient ||
     (patternId === 'generic-executor' && readOnlyPayload) ||
     (unknownFloorApplied && patternId === null) ||
     (thresholds.productionElevation === 'named' && unnamed)

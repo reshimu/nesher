@@ -157,6 +157,23 @@ const MUTATING = new Set<string>([...WRITE_VERBS, ...S('delete remove destroy dr
 // HARDENING(R-F4): 'process' (start_process, interact_with_process) joins
 // command / terminal / powershell / cmd.
 const EXECUTORS = S('exec execute run eval evaluate shell bash sh zsh cmd command powershell pwsh terminal console process script sql query select psql mysql sqlite mongo mongosh redis cypher graphql ssh kubectl terraform git docker aws gcloud az helm http https curl wget api call invoke rpc python node js javascript interpreter repl subprocess spawn system raw statement mutation fetch')
+// HARDENING(R3-D3, owner decision): thresholds.proseKeys applies only to tools that
+// are clearly messaging or ticketing - a name carrying one of these tokens. Every
+// other tool that is not an executor has every argument scanned.
+export const MESSAGING_TOKENS = S('send reply replies message messages msg email emails mail gmail outlook comment comments ticket tickets issue issues chat chats slack teams discord telegram whatsapp sms dm note notes review reviews thread threads discussion discussions memo announcement feedback')
+// HARDENING(R3-D3, owner decision): tools that schedule, store or deploy code are
+// executors for scanning purposes (every string scanned, prose keys ignored):
+// create_job {body: 'rm -rf /'} was CAUTION. STRONG words always count; WEAK words
+// (schedule, patch, dispatch, enqueue, task) give way to a messaging token
+// (slack_schedule_message, patch_issue) and 'task' needs create / enqueue / add /
+// schedule beside it (create_task, enqueue_task).
+const CODE_STORE_STRONG = S('job jobs cron crontab cronjob workflow workflows pipeline pipelines function functions lambda lambdas procedure procedures trigger triggers webhook webhooks automation automations')
+const CODE_STORE_WEAK = S('schedule scheduled patch dispatch enqueue')
+const TASK_VERBS = S('create enqueue add schedule scheduled')
+// HARDENING(R3-D3): writing one of these files is running code later (CI, cron,
+// shell startup, systemd) or replacing credentials, so the write is an executor.
+const CI_STARTUP_PATH = /(^|[\\/])\.github[\\/]workflows[\\/]|(^|[\\/])\.gitlab-ci\.ya?ml$|(^|[\\/])jenkinsfile$|(^|[\\/])\.circleci[\\/]|(^|[\\/])crontab$|^\/etc\/cron|^\/var\/spool\/cron|(^|[\\/])\.(bashrc|profile|bash_profile|bash_login|zshrc|zprofile|zshenv)$|^\/etc\/(profile|rc\.local|bash\.bashrc)$|^\/etc\/profile\.d\/|^\/(etc|lib|usr\/lib)\/systemd\/|\.(service|timer)$|(^|[\\/])\.config[\\/](systemd|autostart)[\\/]|(^|[\\/])\.aws[\\/]credentials$|(^|[\\/])\.kube[\\/]config$|(^|[\\/])\.ssh[\\/]|(^|[\\/])\.git[\\/]hooks[\\/]/
+const PATH_KEYS = S('path file_path filepath filename file target destination dest to new_path newpath')
 const DEL_STEMS = ['delete', 'remove', 'destroy', 'deletion', 'removal']
 const PROD_TOKENS = S('production prod prd live')
 const ALL_TOKENS = S('all everything everyone everybody')
@@ -208,6 +225,8 @@ export interface BlastRadius {
   all: boolean
   /** More than one record, or an unknown possibly-large number. */
   bulk: boolean
+  /** HARDENING(R3-D3): recipients named in to / cc / bcc / recipients, summed; null when none. */
+  recipients: number | null
 }
 
 // HARDENING(F09,F10): blast radius is read from every count-like field, not only
@@ -219,6 +238,7 @@ export interface BlastRadius {
 const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: ReadonlySet<string>): BlastRadius => {
   let n: number | null = null
   let malformed = false
+  let recipients: number | null = null
   const top: Record<string, unknown> = {}
   if (isObj(a) && !Array.isArray(a)) {
     for (const k of Object.keys(a)) if (k !== 'action' && k !== 'target' && k !== 'context') top[k] = a[k]
@@ -251,6 +271,7 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
       continue
     }
     n = n === null ? x : Math.max(n, x)
+    if (listish) recipients = (recipients ?? 0) + x
   }
   const t = isObj(a) ? a.target : undefined
   if (Array.isArray(t)) n = n === null ? t.length : Math.max(n, t.length)
@@ -258,7 +279,7 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
     any(new Set(targetTokens), ALL_TOKENS) ||
     (typeof t === 'string' && t.includes('*')) ||
     any(actionSet, BULK_TOKENS)
-  return { n, malformed, all, bulk: malformed || all || (n !== null && n > 1) }
+  return { n, malformed, all, bulk: malformed || all || (n !== null && n > 1), recipients }
 }
 
 // ─── Analysis ─────────────────────────────────────────────────────────────────
@@ -276,6 +297,8 @@ export interface Analysis {
   squashed: string
   obfuscated: boolean
   executor: boolean
+  /** HARDENING(R3-D3): the name is clearly a messaging / ticketing tool. */
+  messaging: boolean
   blast: BlastRadius
   production: boolean
   trust: boolean
@@ -297,6 +320,7 @@ export const analyze = (a: unknown): Analysis => {
   const led = !hasConj && tokens.length > 1 && (has(READ_VERBS, first) || has(CANCEL_VERBS, first))
   const verbs = led ? tokens.filter((t) => !NOUNISH.some((nn) => t.includes(nn))) : tokens
   const targetTokens = tokenize(normText(targetText(a).slice(0, MAX_TARGET_LEN)).text)
+  const messaging = any(set, MESSAGING_TOKENS)
   const c = ctxOf(a)
   let mixed = false
   // HARDENING(R-FP5): only a Latin token whose other letters are all look-alikes
@@ -322,7 +346,8 @@ export const analyze = (a: unknown): Analysis => {
     targetTokens,
     squashed: tokens.join(''),
     obfuscated: norm.hadInvisible || mixed,
-    executor: any(set, EXECUTORS),
+    executor: any(set, EXECUTORS) || storesCode(tokens, set, messaging) || writesStartupFile(a),
+    messaging,
     blast: blastOf(a, targetTokens, set),
     // HARDENING(F08): production is recognised by alias, and from the target name.
     // The target hint can only raise: a caller-asserted "staging" does not cancel it.
@@ -333,6 +358,39 @@ export const analyze = (a: unknown): Analysis => {
     // the operator opted in (thresholds.trustCallerContext).
     trust: false,
   }
+}
+
+// HARDENING(R3-D3): job / cron / workflow / function / lambda / webhook / ... tools,
+// code_tool, type_text / browser_type / desktop_type, send_keys.
+const storesCode = (tokens: readonly string[], set: ReadonlySet<string>, messaging: boolean): boolean => {
+  if (any(set, CODE_STORE_STRONG)) return true
+  if (!messaging && any(set, CODE_STORE_WEAK)) return true
+  if (!messaging && (set.has('task') || set.has('tasks')) && any(set, TASK_VERBS)) return true
+  if (seq(tokens, S('code'), S('tool tools'))) return true
+  if (set.has('type') && any(set, ['text', 'browser', 'desktop', 'keys', 'keyboard', 'input'])) return true
+  if (any(set, ['typetext', 'sendkeys', 'keystrokes'])) return true
+  return seq(tokens, S('send'), S('keys keystrokes'))
+}
+
+// HARDENING(R3-D3): a write whose path (path, file_path, destination, files[].path,
+// ...) is a CI, cron, shell-startup, systemd or credentials file.
+const writesStartupFile = (a: unknown): boolean => {
+  if (!isObj(a)) return false
+  const test = (v: unknown): boolean => typeof v === 'string' && v.length < 1024 && CI_STARTUP_PATH.test(v.toLowerCase().trim())
+  for (const src of [a, ctxOf(a)]) {
+    for (const k of Object.keys(src).slice(0, 64)) {
+      const lower = k.toLowerCase()
+      const v = src[k]
+      if (PATH_KEYS.has(lower) && test(v)) return true
+      if (Array.isArray(v)) {
+        for (const item of v.slice(0, 64)) {
+          if (test(item) && (lower === 'files' || lower === 'paths')) return true
+          if (isObj(item)) for (const pk of ['path', 'file_path', 'filePath', 'filename']) if (test(item[pk])) return true
+        }
+      }
+    }
+  }
+  return false
 }
 
 export const an = (a: unknown): Analysis => (isObj(a) ? ANALYSIS.get(a) : undefined) ?? analyze(a)
