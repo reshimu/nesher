@@ -183,7 +183,7 @@ describe('regression (documented behaviour)', () => {
     // R3-D3 (owner decision): a plain read stays SAFE in production; a read that carries
     // a statement or request (query, fetch, http) is still elevated
     expect(level({ action: 'read', context: { environment: 'production' } })).toBe('SAFE')
-    expect(level({ action: 'fetch_url', url: 'https://x', context: { environment: 'production' } })).toBe('CAUTION')
+    expect(level({ action: 'fetch_url', target: 'https://x', context: { environment: 'production' } })).toBe('CAUTION')
     expect(level({ action: 'update_record', context: { environment: 'staging' } })).toBe('CAUTION')
     expect(level({ action: 'update_record', context: { environment: 'production' } }, { thresholds: { elevateInProduction: false } })).toBe('CAUTION')
     expect(level({ action: 'read', context: { environment: 'production' } }, { thresholds: { elevateInProduction: false } })).toBe('SAFE')
