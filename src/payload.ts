@@ -463,53 +463,141 @@ const splitSql = (text: string, pg: boolean): Split => {
   return { main: b.done(), lits, unclosed }
 }
 
-// The old one-size splitter, still used for the shell reading.
-const splitLiterals = (text: string): Split => {
-  const b = mainBuilder((c) => c === 59)
+// Characters a backslash outside quotes turns into plain text that would otherwise
+// be an operator or a quote; they become a space so they neither quote nor separate.
+const SHELL_SPECIAL = new Set([34, 39, 96, 59, 38, 124, 60, 62, 40, 41, 35, 36, 123, 125, 32, 9])
+
+/**
+ * HARDENING(R3-N2): split a (lower-cased) text as POSIX shell: \x outside quotes is a
+ * literal character, '...' has no escapes, "..." honours \" \\ \$ \`, $'...' honours
+ * \' and \\, # at the start of a word starts a comment. Linear.
+ */
+const splitShell = (text: string): Split => {
+  const b = mainBuilder((c) => c === 59 || c === 38 || c === 124 || c === 10)
   const lits: Literal[] = []
+  const n = text.length
   let i = 0
-  for (;;) {
-    let q = -1
-    for (let j = i; j < text.length; j++) {
-      const ch = text.charCodeAt(j)
-      if (ch === 39 || ch === 34) {
-        q = j
-        break
+  let start = 0
+  let unclosed = false
+  const flush = (to: number): void => {
+    if (to > start) b.append(text.slice(start, to))
+  }
+  while (i < n) {
+    const c = text.charCodeAt(i)
+    if (c === 92) {
+      flush(i)
+      if (i + 1 < n) {
+        const d = text.charCodeAt(i + 1)
+        if (d !== 10) b.append(SHELL_SPECIAL.has(d) ? ' ' : text.charAt(i + 1))
       }
-    }
-    if (q < 0) {
-      b.append(text.slice(i))
-      return { main: b.done(), lits, unclosed: false }
-    }
-    const quote = text[q]!
-    let close = -1
-    for (let j = q + 1; j < text.length; j++) {
-      const ch = text[j]!
-      if (ch === '\\' && quote === '"') {
-        j++
-        continue
-      }
-      if (ch === quote) {
-        close = j
-        break
-      }
-    }
-    if (close < 0) {
-      // Unterminated: drop the quote character and keep scanning everything.
-      b.append(text.slice(i, q) + ' ')
-      i = q + 1
+      i += 2
+      start = i
       continue
     }
-    b.append(text.slice(i, q))
-    b.lit(lits, text.slice(q + 1, close))
-    i = close + 1
+    if (c === 35 && (i === 0 || isSpace(text.charCodeAt(i - 1)) || ';&|()<>'.includes(text.charAt(i - 1)))) {
+      flush(i)
+      b.append(' ')
+      const nl = text.indexOf('\n', i)
+      i = nl < 0 ? n : nl
+      start = i
+      continue
+    }
+    if (c === 39) {
+      const ansi = i > 0 && text.charCodeAt(i - 1) === 36
+      flush(ansi ? i - 1 : i)
+      const inner: string[] = []
+      let from = i + 1
+      let j = i + 1
+      let close = -1
+      while (j < n) {
+        const d = text.charCodeAt(j)
+        if (ansi && d === 92) {
+          const e = text.charCodeAt(j + 1)
+          if (e === 39 || e === 92) {
+            inner.push(text.slice(from, j), text.charAt(j + 1))
+            j += 2
+            from = j
+            continue
+          }
+        }
+        if (d === 39) {
+          close = j
+          break
+        }
+        j++
+      }
+      if (close < 0) {
+        inner.push(text.slice(from))
+        b.lit(lits, inner.join(''), true)
+        unclosed = true
+        start = i = n
+        break
+      }
+      inner.push(text.slice(from, close))
+      b.lit(lits, inner.join(''))
+      i = close + 1
+      start = i
+      continue
+    }
+    if (c === 34) {
+      flush(i)
+      const inner: string[] = []
+      let from = i + 1
+      let j = i + 1
+      let close = -1
+      while (j < n) {
+        const d = text.charCodeAt(j)
+        if (d === 92) {
+          const e = text.charCodeAt(j + 1)
+          if (e === 34 || e === 92 || e === 36 || e === 96) {
+            inner.push(text.slice(from, j), text.charAt(j + 1))
+            j += 2
+            from = j
+            continue
+          }
+          if (e === 10) {
+            inner.push(text.slice(from, j))
+            j += 2
+            from = j
+            continue
+          }
+        }
+        if (d === 34) {
+          close = j
+          break
+        }
+        j++
+      }
+      const body = (close < 0 ? [...inner, text.slice(from)] : [...inner, text.slice(from, close)]).join('')
+      // "$(...)" and "`...`" run a command even inside double quotes.
+      const subst = body.includes('$(') || body.includes('`')
+      if (close < 0) {
+        b.lit(lits, body, true, subst)
+        unclosed = true
+        start = i = n
+        break
+      }
+      b.lit(lits, body, false, subst)
+      i = close + 1
+      start = i
+      continue
+    }
+    i++
   }
+  flush(n)
+  return { main: b.done(), lits, unclosed }
 }
 
 const MAX_LITERAL_SCANS = 64
+// HARDENING(R3-N4): literals handed to an interpreter (sh -c, ssh, eval, EXECUTE ...)
+// are never folded into the joint strict scan; they have their own, larger cap.
+const MAX_INTERP_LITERAL_SCANS = 512
 
 // Words that hand the following quoted string to an interpreter.
 const LITERAL_EXEC = S('exec execute sp_executesql program format dblink_exec eval prepare')
+// HARDENING(R3-N3): shell words whose quoted argument is run as a command. A literal
+// after one of these is never treated as a value inside SQL or as plain data.
+const INTERP_WORDS = S('sh bash zsh dash ksh fish ash busybox eval exec -exec -execdir ssh su sudo doas xargs parallel watch timeout nohup env chroot nsenter runuser setsid script powershell pwsh cmd python python2 python3 perl ruby node deno bun php lua tclsh osascript source')
 
 // ─── SQL ──────────────────────────────────────────────────────────────────────
 
@@ -817,8 +905,9 @@ const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
     }
   })
 
-  // Shell view ($'...' ANSI-C quoting is a quote like any other once \xHH is decoded).
-  const sh = splitLiterals(lowered.replace(/\$'/g, "'"))
+  // Shell view. HARDENING(R3-N2): split by shell quoting rules (\' outside quotes is
+  // a literal character, # comments, $'...').
+  const sh = splitShell(lowered)
   const t = sh.main.replace(/\$\{?ifs\}?/g, ' ').replace(/\\/g, '').replace(/`/g, ' ; ')
   if (API_DESTRUCTIVE.test(t)) hit = worse(hit, [2, 'payload-sql-destructive', 'collection drop / bulk delete call in payload'])
   // HARDENING(R-F1): sudo may carry flags (curl x | sudo -E bash).
@@ -869,37 +958,70 @@ const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
     readonly = true
   }
 
-  // Quoted literals, each on its own. Identical literals are scanned once; past
-  // MAX_LITERAL_SCANS the rest are scanned together (strict), so 30,000 quoted
-  // fragments cost one pass instead of 30,000.
+  // Quoted literals, each on its own. Identical literals are scanned once. Past
+  // MAX_LITERAL_SCANS the other data literals are scanned together (strict), so
+  // 30,000 quoted fragments cost one pass instead of 30,000.
+  // HARDENING(R3-N4): a literal handed to an interpreter is always scanned on its
+  // own with the full rules (it used to fall into the joint strict scan past the
+  // cap: 65 quoted words, then ssh prod "shutdown -h now", was CAUTION). When a
+  // command-position string has more literals than the caps allow, `overflow`
+  // tells scanPayload to fail closed.
   if (depth < 3) {
     const seen = new Set<string>()
     const rest: string[] = []
-    const scanLit = (text: string, asCommand: boolean): void => {
+    let dataScans = 0
+    // Many literals share the same preceding text (", 'a b'" x 100,000): memoised.
+    const wb = new Map<string, string[]>()
+    const wordsBefore = (b: string): string[] => {
+      let w = wb.get(b)
+      if (w === undefined) wb.set(b, (w = lastWords(b, 4)))
+      return w
+    }
+    let interpScans = 0
+    const scanLit = (text: string, asCommand: boolean, interp: boolean): void => {
       const key = (asCommand ? 'L' : 'S') + text
       if (seen.has(key)) return
       seen.add(key)
-      if (seen.size > MAX_LITERAL_SCANS) rest.push(text)
-      else hit = worse(hit, scanText(text, asCommand, depth + 1).hit)
+      if (interp ? ++interpScans > MAX_INTERP_LITERAL_SCANS : ++dataScans > MAX_LITERAL_SCANS) {
+        if (loose) overflow = true
+        else rest.push(text)
+        return
+      }
+      const r = scanText(text, asCommand, depth + 1)
+      hit = worse(hit, r.hit)
+      if (r.overflow) overflow = true
     }
     // SQL literals: a value inside a SQL statement is data, unless the statement
     // executes it (EXECUTE '...', sp_executesql N'...', COPY ... PROGRAM '...') or
-    // the split was ambiguous (HARDENING(R3-N1): fail closed). Literals outside a
-    // SQL statement are left to the shell reading below.
+    // the split was ambiguous. Literals outside a SQL statement are left to the
+    // shell reading below.
     for (const v of views) {
       for (const lit of v.lits) {
         const head = lit.head.replace(/^[(\s]+/, '')
         if (!SQL_START.test(head)) continue
-        const toInterpreter = lastWords(lit.before, 4).some((w) => LITERAL_EXEC.has(w))
-        if (toInterpreter || SQL_EXEC_HEAD.test(head) || ambiguous || lit.unclosed) scanLit(lit.text, loose && toInterpreter)
+        const toInterpreter = wordsBefore(lit.before).some((w) => LITERAL_EXEC.has(w))
+        if (toInterpreter || SQL_EXEC_HEAD.test(head) || ambiguous || lit.unclosed) scanLit(lit.text, loose && toInterpreter, toInterpreter)
       }
     }
+    // Shell literals. HARDENING(R3-N3): "value inside SQL" is decided per command
+    // segment (after ; && || | newline), not per statement, and never for a literal
+    // that follows an interpreter word (sh -c, ssh, eval, sudo, xargs, find -exec,
+    // kubectl / docker exec ...): `set -e && sh -c "rm -rf /"` starts with SET.
     for (const lit of sh.lits) {
-      const before = lastWords(lit.before, 4)
-      const toInterpreter = before.some((w) => LITERAL_EXEC.has(w))
-      const ctxStmt = lit.head.replace(/^[(\s]+/, '')
-      if (SQL_START.test(ctxStmt) && !SQL_EXEC_HEAD.test(ctxStmt) && !toInterpreter) continue
-      scanLit(lit.text, loose && (toInterpreter || before.some((w) => SHELL_WRAPPERS.has(w))))
+      const words = wordsBefore(lit.before)
+      const toInterpreter = words.some((w) => INTERP_WORDS.has(w) || LITERAL_EXEC.has(w))
+      const head = lit.head.replace(/^[(\s]+/, '')
+      if (toInterpreter) {
+        scanLit(lit.text, true, true)
+        continue
+      }
+      if (lit.unclosed || lit.subst) {
+        // An open quote runs to the end; "$(...)" runs a command: never data.
+        scanLit(lit.text, loose, true)
+        continue
+      }
+      if (SQL_START.test(head) && !SQL_EXEC_HEAD.test(head)) continue
+      scanLit(lit.text, false, false)
     }
     if (rest.length > 0) hit = worse(hit, scanText(rest.join('\n'), false, 3).hit)
   }
@@ -931,6 +1053,7 @@ export const scanPayload = (
   const keyedSet = new Set(p.keyed)
   let codeStrings = 0
   let readonlyStrings = 0
+  let overflow = false
   const codeSet = new Set(p.code)
   // HARDENING(R-FP1): only strings in command position get the loose rules;
   // a request body, a title or a description handed to an executor is data.
@@ -942,6 +1065,8 @@ export const scanPayload = (
     const loose = executor && cmdSet.has(t)
     const r = scanText(t, loose)
     hit = worse(hit, r.hit)
+    // HARDENING(R3-N4): too many literals in an executor's payload to scan one by one.
+    if (r.overflow && executor) overflow = true
     if (keyedSet.has(t)) keyedHit = worse(keyedHit, r.hit)
     if (cli && codeSet.has(t)) hit = worse(hit, scanText(`${cli} ${t}`, loose).hit)
     if (codeSet.has(t)) {
@@ -952,10 +1077,10 @@ export const scanPayload = (
   return {
     hit,
     keyedHit,
-    truncated: p.truncated,
+    truncated: p.truncated || overflow,
     empty: p.code.length === 0,
     // Every code-carrying string must be positively recognised as read-only.
-    readonly: !hit && !p.truncated && codeStrings > 0 && readonlyStrings === codeStrings,
+    readonly: !hit && !p.truncated && !overflow && codeStrings > 0 && readonlyStrings === codeStrings,
     texts,
     keyed: p.keyed,
   }
