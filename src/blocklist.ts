@@ -38,14 +38,27 @@ const indexTokens = (tokens: readonly string[]): TokenIndex => {
   return { z, marks }
 }
 
-/** Whether `needle` (separator-free) equals a run of whole tokens. */
+/**
+ * Whether `needle` (separator-free) equals a run of whole tokens.
+ * HARDENING(R3-N13): or a token prefix of one, so plurals and compounds are
+ * blocked too ('drop_database' blocks drop_databases, 'purge' blocks purgecache
+ * and purgeall). The run must start on a token boundary. An entry shorter than 4
+ * characters only extends by a plural s / es ('rm' blocks rms, not rmdir-like
+ * words it was never meant for; 'del' does not block delivery or deleted).
+ */
 const hasRun = (ix: TokenIndex, needle: string): boolean => {
   if (needle === '') return false
   let from = 0
   for (;;) {
     const i = ix.z.indexOf(needle, from)
     if (i < 0) return false
-    if (ix.marks[i] === 1 && ix.marks[i + needle.length] === 1) return true
+    if (ix.marks[i] === 1) {
+      const end = i + needle.length
+      if (ix.marks[end] === 1) return true
+      if (needle.length >= 4) return true
+      if (ix.z.charAt(end) === 's' && ix.marks[end + 1] === 1) return true
+      if (ix.z.startsWith('es', end) && ix.marks[end + 2] === 1) return true
+    }
     from = i + 1
   }
 }

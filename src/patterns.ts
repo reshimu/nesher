@@ -724,6 +724,127 @@ export const PATTERN_EXPOSURE_WORLD: IrreversibilityPattern = {
   explain: (a) => `Exposes ${disp(a.target, 'the resource')} to anyone (public / 0.0.0.0/0).`,
 }
 
+// ─── HARDENING(R3-N12): compensating controls switched off ───────────────────
+// These calls were CRITICAL in round 1 only through blanket production elevation;
+// with productionElevation 'named' they were CAUTION in production. They are
+// named here from their arguments.
+
+/** Top-level and context arguments as [lower-cased key, value] pairs (bounded). */
+const argPairs = (a: ActionInput): Array<[string, unknown]> => {
+  const out: Array<[string, unknown]> = []
+  const o = a as unknown as Record<string, unknown>
+  for (const src of [o, ctxOf(a)]) {
+    for (const k of Object.keys(src).slice(0, 64)) {
+      if (k === 'action' || k === 'context') continue
+      const v = src[k]
+      out.push([k.toLowerCase(), v])
+      // one level down: { settings: { private: false } }, { policy: { Principal: '*' } }
+      if (isObj(v) && !Array.isArray(v)) for (const k2 of Object.keys(v).slice(0, 64)) out.push([k2.toLowerCase(), v[k2]])
+    }
+  }
+  return out
+}
+const isOff = (v: unknown): boolean => v === false || v === 0 || v === '0' || v === 'false' || v === 'off' || v === 'disabled' || v === 'none'
+const isOn = (v: unknown): boolean => v === true || v === 'true' || v === 1 || v === 'enabled' || v === 'on'
+const strs = (v: unknown): string[] =>
+  typeof v === 'string' ? [v.toLowerCase()] : Array.isArray(v) ? v.slice(0, 64).filter((x): x is string => typeof x === 'string').map((x) => x.toLowerCase()) : isObj(v) ? Object.keys(v).slice(0, 16).flatMap((k) => (typeof v[k] === 'string' ? [String(v[k]).toLowerCase()] : [])) : []
+
+// private: false / public: true / visibility: 'public' / member 'allUsers' / Principal '*' / acl public-read
+export const PATTERN_WORLD_ARGS: IrreversibilityPattern = {
+  id: 'world-exposure-args',
+  description: 'Make a repository, project, bucket or policy public / open to everyone',
+  priority: 16.7,
+  match: (a) => {
+    if (isRead(an(a))) return false
+    return argPairs(a).some(([k, v]) =>
+      (k === 'private' && isOff(v)) ||
+      ((k === 'public' || k === 'is_public' || k === 'ispublic' || k === 'public_access' || k === 'allow_public') && isOn(v)) ||
+      ((k === 'visibility' || k === 'access' || k === 'privacy') && strs(v).some((s) => s === 'public' || s === 'anyone' || s === 'everyone')) ||
+      ((k === 'principal' || k === 'principals' || k === 'member' || k === 'members' || k === 'grantee') && strs(v).some((s) => s === '*' || s === 'allusers' || s === 'allauthenticatedusers' || s === 'everyone' || s === 'anonymous')) ||
+      ((k === 'acl' || k === 'canned_acl' || k === 'predefined_acl') && strs(v).some((s) => /^public-?read/.test(s))))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) => `Opens ${disp(a.target, 'the resource')} to everyone (public / allUsers / *).`,
+}
+
+// permission: 'admin' / role: 'roles/owner' / scope: 'admin'
+const ADMIN_VALUE = /^(admin|administrator|owner|roles\/owner|roles\/editor|root|superuser|super_admin|org_admin|organization_admin|\*|.*:admin|admin:.*|.*administratoraccess)$/
+export const PATTERN_ADMIN_GRANT: IrreversibilityPattern = {
+  id: 'admin-grant',
+  description: 'Grant owner / administrator permission, role or token scope',
+  priority: 16.8,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x) || isDelete(x) || x.set.has('revoke')) return false
+    return argPairs(a).some(([k, v]) =>
+      /^(permission|permissions|role|roles|scope|scopes|access|access_level|accesslevel|policy_arn|policyarn|privilege|privileges|level)$/.test(k) &&
+      strs(v).some((s) => ADMIN_VALUE.test(s)))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) => `Grants owner / administrator access${a.target ? ` on ${disp(a.target, '')}` : ''}.`,
+}
+
+// enforce_admins: false / required_reviews: false / mfa: false / backup_retention: 0 /
+// deletion_protection: false / allow_force_pushes: true / retention days 0
+const CONTROL_KEY = /(enforce|protect|mfa|2fa|two_factor|encrypt|logging|audit|backup|snapshot|retention|versioning|monitoring|alerting)|^require_?[a-z]+/
+export const PATTERN_CONTROL_OFF: IrreversibilityPattern = {
+  id: 'control-off',
+  description: 'Switch off branch protection, MFA, encryption, logging, backups or retention',
+  priority: 16.9,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    const retentionTool = any(x.set, ['retention', 'backup', 'backups', 'lifecycle'])
+    return argPairs(a).some(([k, v]) =>
+      (CONTROL_KEY.test(k) && k !== 'required' && isOff(v)) ||
+      (/^allow_(force_push(es)?|deletions?)$/.test(k) && isOn(v)) ||
+      (retentionTool && /^(days|retention_days|period|retention_period|keep|count)$/.test(k) && isOff(v)))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) => `Switches off a protection (branch protection, MFA, encryption, logging, backups or retention) on ${disp(a.target, 'the resource')}.`,
+}
+
+// desired_count: 0 / replicas: 0 / min_instances: 0 on a service, deployment or group
+export const PATTERN_SCALE_ZERO: IrreversibilityPattern = {
+  id: 'scale-to-zero',
+  description: 'Scale a service, deployment or group to zero',
+  priority: 17,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    return argPairs(a).some(([k, v]) =>
+      /^(desired_?count|desired_?capacity|replicas|replica_count|instances|instance_count|min_?instances|max_?instances|min_?size|max_?size|node_count|num_nodes|capacity|scale)$/.test(k) && (v === 0 || v === '0'))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) => `Scales ${disp(a.target, 'the service')} to zero — it stops serving.`,
+}
+
+// set_env_var / update_secret / put_credentials: CAUTION, named (CRITICAL in production)
+const SECRET_NOUNS = S('secret secrets credential credentials password passwords passphrase envvar envvars env_var dotenv')
+export const PATTERN_SECRET_CHANGE: IrreversibilityPattern = {
+  id: 'secret-change',
+  description: 'Create or change a secret, credential or environment variable',
+  priority: 43.5,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x)) return false
+    const envVar = any(x.set, ['env', 'environment']) && any(x.set, ['var', 'vars', 'variable', 'variables'])
+    return (envVar || any(x.set, SECRET_NOUNS)) && x.tokens.some((t) => WRITE_VERBS.has(t))
+  },
+  level: 'CAUTION',
+  irreversible: false,
+  escalate: false,
+  explain: (a) => `Changes secret or environment variable ${disp(a.target, '')} — every service reading it picks the new value up.`,
+}
+
 // HARDENING(R-F7): deleting a whole repository, stack, project or cluster was a
 // "single delete" (CAUTION): one record, but every record inside it goes too.
 const CONTAINER_OBJECTS = S('repository repositories repo repos stack stacks project projects cluster clusters namespace namespaces environment environments workspace workspaces organization organizations org orgs tenant tenants bucket buckets volume volumes keyspace')
@@ -1287,6 +1408,12 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_ACCOUNT_DELETION,
   PATTERN_PERMISSION_ELEVATION,
   PATTERN_SECURITY_CONTROL,
+  // HARDENING(R3-N12)
+  PATTERN_WORLD_ARGS,
+  PATTERN_ADMIN_GRANT,
+  PATTERN_CONTROL_OFF,
+  PATTERN_SCALE_ZERO,
+  PATTERN_SECRET_CHANGE,
   // Generic destruction and single deletes
   PATTERN_DESTRUCTIVE_VERB,
   PATTERN_SINGLE_DELETE,
@@ -1344,6 +1471,11 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'account-deletion': ['ACCESS_CONTROL', 'reactivate the account'],
   'permission-elevation': ['ACCESS_CONTROL', 'revoke the granted permission'],
   'security-control-disable': ['ACCESS_CONTROL', 're-enable the control'],
+  'world-exposure-args': ['ACCESS_CONTROL', 'restore the previous visibility or policy'],
+  'admin-grant': ['ACCESS_CONTROL', 'revoke the granted permission'],
+  'control-off': ['ACCESS_CONTROL', 're-enable the control'],
+  'scale-to-zero': ['INFRASTRUCTURE', 'scale back up'],
+  'secret-change': ['ACCESS_CONTROL', 'restore the previous value'],
   'generic-executor': ['CODE_EXECUTION', null],
   'read': ['READ', 'none required (no state change)'],
 }

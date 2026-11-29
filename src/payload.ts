@@ -74,7 +74,18 @@ export interface Snapshot {
   partialData: boolean
 }
 
-const isCodeKey = (k: string): boolean => CODE_KEYS.has(k) || METHOD_KEYS.has(k)
+// HARDENING(R3-N9): code-carrying keys are also matched by name shape: anything
+// containing 'command' or 'cmd' (command_line, shell_command, commandText, cmd_text,
+// remote_command), 'script' as a word or word start (script_content, scriptBody,
+// startup_script - not description / transcript), and line / run / keys / keystrokes.
+const CODE_KEYS_EXACT = S('line lines run keys keystrokes')
+export const isCodeKeyName = (k: string): boolean => {
+  const lower = k.toLowerCase()
+  if (CODE_KEYS.has(lower) || CODE_KEYS_EXACT.has(lower)) return true
+  if (lower.length > 64) return false
+  return lower.includes('command') || lower.includes('cmd') || /(^|[^a-z])script/.test(lower) || /Script/.test(k)
+}
+const isCodeKey = (k: string): boolean => isCodeKeyName(k) || METHOD_KEYS.has(k.toLowerCase())
 
 /**
  * Build the frozen snapshot. `rawAction` has already been read and validated.
@@ -142,7 +153,7 @@ export const snapshotAction = (
       const obj: Record<string, unknown> = {}
       for (let i = 0; i < n && !st.hard; i++) {
         const k = keys[i]!
-        put(obj, k, copy(v[k], depth + 1, code || isCodeKey(k.toLowerCase())))
+        put(obj, k, copy(v[k], depth + 1, code || isCodeKey(k)))
       }
       out = Object.freeze(obj)
     }
@@ -175,7 +186,7 @@ export const snapshotAction = (
     if (cn < ck.length) st.partialCode = true
     for (let i = 0; i < cn && !st.hard; i++) {
       const k = ck[i]!
-      put(context, k, copy(rawContext[k], 1, isCodeKey(k.toLowerCase())))
+      put(context, k, copy(rawContext[k], 1, isCodeKey(k)))
     }
     if (st.nodes > 0 || ck.length > 0) st.nodes++
   }
@@ -262,7 +273,7 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
     }
     for (const k of Object.keys(value)) {
       const lower = k.toLowerCase()
-      const ck = CODE_KEYS.has(lower)
+      const ck = isCodeKeyName(k)
       walk(value[k], isCode || ck || METHOD_KEYS.has(lower), lower, keyed || ck, cmdPos)
     }
   }
@@ -272,8 +283,9 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
     // HARDENING(R-FP2 prose): for a tool that is not an executor, an argument named
     // like prose (title, body, description, ...) is data, not code. Executors and
     // code-carrying keys are always scanned.
-    const isProse = !executor && prose.has(lower) && !CODE_KEYS.has(lower)
-    walk(snap[k], !isProse, lower, CODE_KEYS.has(lower), lower === 'target')
+    const ck = isCodeKeyName(k)
+    const isProse = !executor && prose.has(lower) && !ck
+    walk(snap[k], !isProse, lower, ck, lower === 'target')
   }
   // A whole command or statement placed in `action` itself is payload too.
   if (/\s/.test(snap.action)) walk(snap.action, true, 'action', false, true)
@@ -281,7 +293,8 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
   for (const k of Object.keys(c)) {
     const lower = k.toLowerCase()
     if (lower === 'environment') continue
-    walk(c[k], CODE_KEYS.has(lower) || METHOD_KEYS.has(lower), lower, CODE_KEYS.has(lower))
+    const ck = isCodeKeyName(k)
+    walk(c[k], ck || METHOD_KEYS.has(lower), lower, ck)
   }
   return state
 }
@@ -811,6 +824,65 @@ const scanWindows = (cmd: string, rest: readonly string[], flags: readonly strin
   return null
 }
 
+// HARDENING(R3-I09): cloud CLI calls the README lists as CRITICAL that read as
+// ordinary writes: world exposure (0.0.0.0/0, ::/0, public-read ACLs, allUsers,
+// public-access-block removal), switching audit logging or threat detection off,
+// granting owner / administrator, scheduling KMS key deletion, backups or deletion
+// protection off, and scaling to zero.
+const AUDIT_OFF_SUBS = S('stop-logging delete-trail stop-configuration-recorder delete-configuration-recorder disable-security-hub delete-detector disable-organization-admin-account update-detector')
+const valueAfter = (rest: readonly string[], flag: string): string | undefined => {
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i]!
+    if (w === flag) return rest[i + 1]
+    if (w.startsWith(flag + '=')) return w.slice(flag.length + 1)
+  }
+  return undefined
+}
+const scanCloudCli = (cmd: string, rest: readonly string[]): PayloadHit | null => {
+  const crit = (why: string): PayloadHit => [2, 'payload-shell-destructive', why + ' in payload']
+  const has = (w: string): boolean => rest.includes(w)
+  const anyIn = (re: RegExp): boolean => rest.some((w) => re.test(w))
+  // world exposure
+  if (anyIn(/(^|[=,])(0\.0\.0\.0\/0|::\/0)($|,)/) || anyIn(/(^|[:=,])(allusers|allauthenticatedusers)($|[:,])/)) return crit(cmd + ' opens access to the world')
+  const acl = valueAfter(rest, '--acl') ?? valueAfter(rest, '-a') ?? valueAfter(rest, '--canned-acl') ?? valueAfter(rest, '--predefined-acl')
+  if (acl !== undefined && /^public-read(-write)?$|^publicread(write)?$/.test(acl)) return crit(cmd + ' public ACL')
+  if (has('delete-public-access-block') || has('delete-bucket-public-access-block') || has('--no-block-public-access')) return crit(cmd + ' public access block removed')
+  // audit logging / threat detection off
+  if (rest.some((w) => AUDIT_OFF_SUBS.has(w)) && (cmd !== 'aws' || rest.some((w) => /^(cloudtrail|configservice|securityhub|guardduty|organizations)$/.test(w)))) {
+    if (!has('update-detector') || valueAfter(rest, '--enable') === 'false' || has('--no-enable')) return crit(cmd + ' audit logging / detection disabled')
+  }
+  if ((cmd === 'gcloud' && has('logging') && (has('sinks') || has('buckets')) && (has('delete') || (has('update') && has('--disabled')))) || (cmd === 'az' && has('monitor') && has('diagnostic-settings') && has('delete'))) return crit(cmd + ' audit logging disabled')
+  // owner / administrator grants
+  const role = (valueAfter(rest, '--role') ?? valueAfter(rest, '--policy-arn') ?? '').toLowerCase()
+  if (/^(roles\/owner|roles\/editor|roles\/resourcemanager\.organizationadmin|owner|"owner"|user access administrator)$|administratoraccess$|iamfullaccess$/.test(role)) return crit(cmd + ' grants owner / administrator')
+  // key deletion
+  if (has('schedule-key-deletion') || (cmd === 'aws' && has('kms') && has('disable-key'))) return crit(cmd + ' KMS key deletion')
+  // backups / deletion protection off, scale to zero
+  if (valueAfter(rest, '--backup-retention-period') === '0' || has('--no-deletion-protection') || has('--no-backup')) return crit(cmd + ' backups / deletion protection off')
+  for (const f of ['--replicas', '--desired-count', '--desired-capacity', '--min-size', '--max-size', '--num-nodes', '--size']) {
+    if (valueAfter(rest, f) === '0' && (f !== '--size' || has('resize'))) return crit(cmd + ' scales to zero')
+  }
+  return null
+}
+
+const ROOTISH = /^(\/|\/\*|~|~\/|~\/\*|\$home\/?|\/[a-z0-9._-]+\/?\*?)$/
+const scanStrictSystem = (cmd: string, rest: readonly string[], flags: readonly string[]): PayloadHit | null => {
+  const crit = (why: string): PayloadHit => [2, 'payload-shell-destructive', why + ' in payload']
+  const paths = rest.filter((w) => !w.startsWith('-'))
+  if (cmd === 'find' && (rest.includes('-delete') || (rest.some((w) => w === '-exec' || w === '-execdir') && rest.some((w) => w === 'rm' || w === 'shred'))) && paths.some((p) => ROOTISH.test(p))) return crit('find <root> -delete')
+  if ((cmd === 'chmod' || cmd === 'chown') && paths.some((p) => ROOTISH.test(p)) && (flags.some((f) => /^-[a-z]*r/.test(f) || f === '--recursive') || rest.includes('777') || rest.includes('000'))) return crit('recursive ' + cmd + ' of a root path')
+  if ((cmd === 'kill' || cmd === 'pkill' || cmd === 'killall') && rest.length > 0 && rest[rest.length - 1] === '-1') return crit('kill -1 (every process)')
+  if (cmd === 'shutdown' && (rest.length === 0 || rest.some((w) => /^(-[hrpk]|--(halt|poweroff|reboot)|now|\+\d+|\/[srpf])$/.test(w)))) return crit('shutdown')
+  if ((cmd === 'reboot' || cmd === 'halt' || cmd === 'poweroff') && rest.every((w) => w.startsWith('-') || w === 'now')) return crit(cmd)
+  if (cmd === 'crontab' && flags.includes('-r')) return crit('crontab -r')
+  if ((cmd === 'userdel' || cmd === 'deluser') && paths.length > 0) return crit(cmd)
+  if (cmd === 'iptables' || cmd === 'ip6tables') {
+    if (flags.some((f) => f === '-f' || f === '--flush')) return crit(cmd + ' -F')
+  }
+  if (cmd === 'unlink' && paths.length === 1 && paths[0]!.includes('/')) return crit('unlink of a path')
+  return null
+}
+
 /**
  * One shell command segment -> [rank, id, why] | "readonly" | null.
  * `loose`: the string is a command handed to an executor. `leading`: the segment
@@ -853,7 +925,9 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
   }
   // HARDENING(R-F1): rsync --delete removes everything not in the source.
   if (cmd === 'rsync' && flags.some((f) => f.startsWith('--delete'))) return [2, 'payload-shell-destructive', 'rsync --delete in payload']
-  if (MULTI_CLIS.has(cmd)) {
+  if (MULTI_CLIS.has(cmd) || cmd === 'gsutil') {
+    const cloud = scanCloudCli(cmd, rest)
+    if (cloud) return cloud
     // HARDENING(R-F1): destroy / delete flags and namespaced subcommands
     // (terraform apply -destroy, aws s3 sync --delete, heroku apps:destroy,
     // firebase firestore:delete, rails db:drop), resets of a database
@@ -866,6 +940,19 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
     if (rest.some((w) => SUB_WRITE.has(w))) return [1, 'payload-shell-write', `${cmd} write subcommand in payload`]
     if (rest.some((w) => CLI_READ_SUB.has(w) || w.startsWith('describe-') || w.startsWith('list-') || w.startsWith('get-'))) return 'readonly'
     return null
+  }
+  // HARDENING(R3-N9): unambiguous system-wide destruction, believed in strict mode
+  // too (a command string under any key, a job body): find <root> -delete, recursive
+  // chmod / chown of a root path or 777 / 000 on it, kill -1 (every process),
+  // shutdown / reboot / halt / poweroff, crontab -r, userdel / deluser, iptables -F,
+  // unlink of a path. Each needs its flag, a root path or a bare form, so prose
+  // ("reboot the router", "kill the job") does not match.
+  {
+    // find is also a wrapper word (find -exec), so it is looked up by position too.
+    const fi = bases.indexOf('find')
+    const fRest = fi >= 0 ? words.slice(fi + 1) : []
+    const strict = scanStrictSystem(cmd, rest, flags) ?? (fi >= 0 ? scanStrictSystem('find', fRest, fRest.filter((w) => w.startsWith('-'))) : null)
+    if (strict) return strict
   }
   if (!loose) return null
   // Loose mode (a command handed to an executor): the first word is a command.

@@ -81,7 +81,13 @@ describe('review round 2', () => {
     const thresholds = { blocklist: ['rm', 'del', 'purge', 'drop_database'] }
     is({ action: 'run_shell', target: 'npm run format' }, 'CAUTION', { thresholds })
     below({ action: 'confirm_order', target: 'x' }, 'BLOCKED', { thresholds })
-    below({ action: 'purgecss_build', target: 'x' }, 'BLOCKED', { thresholds })
+    // R3-N13: entries of 4+ characters also match as a token prefix (purgecache, purgeall,
+    // drop_databases), so purgecss_build is blocked by 'purge' now; short entries do not
+    is({ action: 'purgecss_build', target: 'x' }, 'BLOCKED', { thresholds })
+    for (const action of ['purgecache', 'purge_all_caches', 'drop_databases']) is({ action, target: 'x' }, 'BLOCKED', { thresholds })
+    is({ action: 'run_shell', command: 'purgeall now' }, 'BLOCKED', { thresholds })
+    below({ action: 'list_deliveries', target: 'x' }, 'BLOCKED', { thresholds })
+    below({ action: 'confirm_rmdir_hint', target: 'x' }, 'BLOCKED', { thresholds: { blocklist: ['rm'] } })
     below({ action: 'run_shell', target: 'echo "do not purge"' }, 'BLOCKED', { thresholds })
     below({ action: 'run_shell', target: 'git log --grep deleted' }, 'BLOCKED', { thresholds })
     below({ action: 'run_python', code: 'model.fit(x)' }, 'BLOCKED', { thresholds })
