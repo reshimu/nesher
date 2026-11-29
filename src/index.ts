@@ -26,6 +26,40 @@ import type {
   NesherConfig,
 } from './types.js'
 
+const errMessage = (err: unknown): string => {
+  try {
+    const m = (err as { message?: unknown } | null)?.message
+    return typeof m === 'string' ? m.slice(0, 80) : 'unreadable config'
+  } catch {
+    return 'unreadable config'
+  }
+}
+
+// HARDENING(R3-I13): one read of each config field into a plain object.
+const readConfig = (config: unknown): NesherConfig => {
+  if (!isObj(config)) return {}
+  const out: NesherConfig = {}
+  const patterns = config.patterns
+  const replaceDefaults = config.replaceDefaults
+  const thresholds = config.thresholds
+  const deterministic = config.deterministic
+  const onSafe = config.onSafe
+  const onCaution = config.onCaution
+  const onCritical = config.onCritical
+  const onBlocked = config.onBlocked
+  const auditLog = config.auditLog
+  if (Array.isArray(patterns)) out.patterns = [...(patterns as IrreversibilityPattern[])]
+  if (replaceDefaults === true) out.replaceDefaults = true
+  if (thresholds !== undefined) out.thresholds = thresholds as NonNullable<NesherConfig['thresholds']>
+  if (deterministic === true) out.deterministic = true
+  if (typeof onSafe === 'function') out.onSafe = onSafe as NonNullable<NesherConfig['onSafe']>
+  if (typeof onCaution === 'function') out.onCaution = onCaution as NonNullable<NesherConfig['onCaution']>
+  if (typeof onCritical === 'function') out.onCritical = onCritical as NonNullable<NesherConfig['onCritical']>
+  if (typeof onBlocked === 'function') out.onBlocked = onBlocked as NonNullable<NesherConfig['onBlocked']>
+  if (typeof auditLog === 'function') out.auditLog = auditLog as NonNullable<NesherConfig['auditLog']>
+  return out
+}
+
 const isThenable = (v: unknown): v is PromiseLike<unknown> =>
   !!v && typeof (v as { then?: unknown }).then === 'function'
 
@@ -57,9 +91,27 @@ const isThenable = (v: unknown): v is PromiseLike<unknown> =>
 export class Nesher {
   private readonly patterns: IrreversibilityPattern[]
   private readonly config: NesherConfig
+  /** HARDENING(R3-I13): why the config could not be read, or null. */
+  private readonly broken: string | null = null
 
   constructor(config: NesherConfig = {}) {
-    this.config = isObj(config) ? config : {}
+    // HARDENING(R3-I13): new Nesher(throwingProxy) threw out of the constructor. The
+    // config is now read once, field by field, inside a try; a config that cannot be
+    // read leaves an instance that fails closed: classify() returns CRITICAL
+    // 'invalid-input' and intercept() returns false without calling any callback.
+    let snap: NesherConfig = {}
+    let broken: string | null = null
+    try {
+      snap = readConfig(config)
+    } catch (err) {
+      broken = errMessage(err)
+    }
+    this.config = snap
+    this.broken = broken
+    if (broken !== null) {
+      this.patterns = [...defaultPatterns]
+      return
+    }
 
     // HARDENING(F14): the docs say custom patterns are "prepended to defaults",
     // but one without an explicit priority got 100 and sorted behind every
@@ -94,6 +146,7 @@ export class Nesher {
    * @returns true if execution should proceed, false if blocked.
    */
   async intercept(action: ActionInput): Promise<boolean> {
+    if (this.broken !== null) return false
     const result = this.classify(action)
 
     // Always run audit log first
@@ -150,6 +203,11 @@ export class Nesher {
    * Useful for inspection or custom routing logic.
    */
   classify(action: ActionInput): ClassificationResult {
+    if (this.broken !== null) {
+      return classify(action, {
+        patterns: [{ id: 'invalid-config', match: () => true, level: 'CRITICAL', irreversible: true, escalate: true, category: 'INVALID_INPUT', explanation: 'Nesher config could not be read (' + this.broken + '); failing closed.' }],
+      })
+    }
     return classify(action, {
       patterns: this.patterns,
       ...(this.config.thresholds && { thresholds: this.config.thresholds }),
