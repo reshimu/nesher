@@ -39,6 +39,10 @@ const CODE_KEYS = S('command cmd commands sql query statement statements script 
 const METHOD_KEYS = S('method http_method httpmethod verb x-http-method-override x-method-override x-http-method')
 const MAX_PAYLOAD_CHARS = 1 << 20
 const MAX_PAYLOAD_NODES = 5e3
+// HARDENING(R3-N5): budget for the plain data of a tool that is not an executor.
+// Exceeding it while a string that would be scanned is left over fails closed.
+const MAX_DATA_CHARS = 4 << 20
+const MAX_DATA_NODES = 2e4
 
 // ─── Snapshot ─────────────────────────────────────────────────────────────────
 // HARDENING(R-D2,R-S1): classify() works on one bounded, frozen copy of the
@@ -82,6 +86,11 @@ export const snapshotAction = (
   envOverride: string | undefined
 ): Snapshot => {
   const st = { nodes: 0, hard: false, partialCode: false, partialData: false }
+  // HARDENING(R3-N7): one copy per object. The same 1M-key object referenced 100
+  // times was enumerated 100 times (22.6 s); it is now copied once and its copy
+  // reused. `partial` remembers whether that copy skipped anything, so a reuse
+  // under a code-carrying key still fails closed.
+  const memo = new WeakMap<object, { out: unknown; partial: boolean }>()
   const skip = (code: boolean): void => {
     if (code) st.partialCode = true
     else st.partialData = true
@@ -94,6 +103,11 @@ export const snapshotAction = (
   const copy = (v: unknown, depth: number, code: boolean): unknown => {
     if (!isObj(v)) return v
     if (st.hard) return undefined
+    const seen = memo.get(v)
+    if (seen !== undefined) {
+      if (seen.partial) skip(code)
+      return seen.out
+    }
     if (++st.nodes > MAX_COPY_NODES) {
       st.hard = true
       return undefined
@@ -102,23 +116,41 @@ export const snapshotAction = (
       skip(code)
       return undefined
     }
+    const was = { code: st.partialCode, data: st.partialData }
+    st.partialCode = false
+    st.partialData = false
+    let out: unknown
     if (Array.isArray(v)) {
       const len = v.length
       const n = Math.min(len, MAX_ARRAY_COPY)
+      // HARDENING(R3-N7): enumerated elements are charged to the node budget.
+      st.nodes += n
       if (n < len) skip(code)
-      const out: unknown[] = n < len ? new Array<unknown>(len) : []
-      for (let i = 0; i < n && !st.hard; i++) out[i] = copy(v[i], depth + 1, code)
-      return Object.freeze(out)
+      const arr: unknown[] = n < len ? new Array<unknown>(len) : []
+      for (let i = 0; i < n && !st.hard; i++) arr[i] = copy(v[i], depth + 1, code)
+      out = Object.freeze(arr)
+    } else {
+      const keys = Object.keys(v)
+      // HARDENING(R3-N7): every enumerated key is charged to the node budget.
+      st.nodes += keys.length
+      if (st.nodes > MAX_COPY_NODES) {
+        st.hard = true
+        return undefined
+      }
+      const n = Math.min(keys.length, MAX_KEYS_PER_OBJECT)
+      if (n < keys.length) skip(code)
+      const obj: Record<string, unknown> = {}
+      for (let i = 0; i < n && !st.hard; i++) {
+        const k = keys[i]!
+        put(obj, k, copy(v[k], depth + 1, code || isCodeKey(k.toLowerCase())))
+      }
+      out = Object.freeze(obj)
     }
-    const keys = Object.keys(v)
-    const n = Math.min(keys.length, MAX_KEYS_PER_OBJECT)
-    if (n < keys.length) skip(code)
-    const out: Record<string, unknown> = {}
-    for (let i = 0; i < n && !st.hard; i++) {
-      const k = keys[i]!
-      put(out, k, copy(v[k], depth + 1, code || isCodeKey(k.toLowerCase())))
-    }
-    return Object.freeze(out)
+    const partial = st.partialCode || st.partialData
+    memo.set(v, { out, partial })
+    st.partialCode = was.code || st.partialCode
+    st.partialData = was.data || st.partialData
+    return out
   }
 
   // One read each of target and context; the action string was read by the caller.
@@ -184,6 +216,9 @@ interface CollectState {
 const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: ReadonlySet<string>): CollectState => {
   const state: CollectState = { code: [], all: [], truncated: false, partial: false, keyed: [], cmd: [] }
   const budget = { code: { n: 0, chars: 0 }, data: { n: 0, chars: 0 } }
+  // HARDENING(R3-N7): a frozen copy shared by many references is walked once per
+  // way of reaching it (flags + key), not once per reference.
+  const visited = new WeakMap<object, Set<string>>()
   const walk = (value: unknown, isCode: boolean, key: string | undefined, keyed = false, cmdPos = false): void => {
     if (state.truncated) return
     if (typeof value === 'string') {
@@ -193,8 +228,15 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
       const b = command ? budget.code : budget.data
       b.n++
       b.chars += value.length
-      if (b.n > MAX_PAYLOAD_NODES || b.chars > MAX_PAYLOAD_CHARS) {
-        if (command) state.truncated = true
+      const over = command
+        ? b.n > MAX_PAYLOAD_NODES || b.chars > MAX_PAYLOAD_CHARS
+        : b.n > MAX_DATA_NODES || b.chars > MAX_DATA_CHARS
+      if (over) {
+        // HARDENING(R3-N5): the data budget used to skip the rest silently, so
+        // 5,001 filler strings (or a 1 MB pad) in front of 'rm -rf /' hid it. A
+        // skipped string that would have been scanned now fails closed; only
+        // strings that are never scanned (prose, plain context data) are skipped.
+        if (command || isCode) state.truncated = true
         else state.partial = true
         return
       }
@@ -206,6 +248,11 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
       return
     }
     if (!isObj(value)) return
+    const way = `${isCode ? 1 : 0}${keyed ? 1 : 0}${cmdPos ? 1 : 0}${key ?? ''}`
+    let ways = visited.get(value)
+    if (ways === undefined) visited.set(value, (ways = new Set()))
+    if (ways.has(way)) return
+    ways.add(way)
     if (Array.isArray(value)) {
       // HARDENING(R-D2): the snapshot keeps a long array's length but only copies a
       // prefix; never iterate the holes.
