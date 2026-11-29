@@ -180,7 +180,6 @@ const ALL_TOKENS = S('all everything everyone everybody')
 const BULK_TOKENS = S('all everything bulk mass many batch multiple')
 // HARDENING(R-F6): more list-shaped argument names (recordIds, to_addresses,
 // emails, recipient_list, member_ids ...).
-const COUNT_KEY_TAIL = S('count quantity qty rows records recipients ids items addresses emails phones members users contacts')
 const LIST_KEYS = S('to cc bcc recipients')
 const RECIPIENT_TOKENS = S('recipient recipients emails addresses')
 export const MAX_ACTION_LEN = 8192
@@ -252,7 +251,11 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
     const isCount = key === 'count'
     const lower = key.toLowerCase()
     const listish = LIST_KEYS.has(lower) || any(RECIPIENT_TOKENS, kt)
-    if (!isCount && !has(COUNT_KEY_TAIL, kt[kt.length - 1]) && !listish && lower !== 'n') continue
+    // HARDENING(R3-N11): only count, ids / *_ids / *Ids and recipient lists (to, cc,
+    // bcc, recipients, recipient_count, to_addresses) are blast radius. stock_count,
+    // review_count, retry_count, word_count, quantity, member_count, rows ... are data
+    // (update_inventory {stock_count: 1000} was CRITICAL).
+    if (!isCount && kt[kt.length - 1] !== 'ids' && !listish) continue
     const v = c[key]
     let x: number
     if (typeof v === 'number') x = v
@@ -302,6 +305,8 @@ export interface Analysis {
   blast: BlastRadius
   production: boolean
   trust: boolean
+  /** HARDENING(R3-N11): thresholds.bulkOperationThreshold, set by classify(). */
+  bulkThreshold: number
 }
 
 // One analysis per classify() call. classify() registers its private snapshot
@@ -357,6 +362,7 @@ export const analyze = (a: unknown): Analysis => {
     // HARDENING(F07): caller-asserted hints are only honoured when classify() says
     // the operator opted in (thresholds.trustCallerContext).
     trust: false,
+    bulkThreshold: 100,
   }
 }
 
@@ -417,6 +423,9 @@ const isDropDatabase = (x: Analysis): boolean =>
 const isEmailSend = (x: Analysis): boolean =>
   pair(x.vset, ['send', 'broadcast', 'blast', 'dispatch', 'deliver'], ['email', 'emails', 'mail', 'newsletter', 'campaign']) ||
   any(x.vset, ['sendemail', 'sendmail', 'emailblast', 'broadcastemail'])
+
+const isMassSend = (x: Analysis): boolean =>
+  x.blast.all || x.blast.malformed || (x.blast.n !== null && x.blast.n > x.bulkThreshold)
 
 const isInherentlyMassEmail = (x: Analysis): boolean =>
   pair(x.vset, ['email', 'emails', 'mail'], ['blast', 'broadcast']) ||
@@ -824,7 +833,7 @@ export const PATTERN_SCALE_ZERO: IrreversibilityPattern = {
   level: 'CRITICAL',
   irreversible: false,
   escalate: true,
-  explain: (a) => `Scales ${disp(a.target, 'the service')} to zero — it stops serving.`,
+  explain: (a) => `Scales ${disp(a.target, 'the service')} to zero \u2014 it stops serving.`,
 }
 
 // set_env_var / update_secret / put_credentials: CAUTION, named (CRITICAL in production)
@@ -842,7 +851,7 @@ export const PATTERN_SECRET_CHANGE: IrreversibilityPattern = {
   level: 'CAUTION',
   irreversible: false,
   escalate: false,
-  explain: (a) => `Changes secret or environment variable ${disp(a.target, '')} — every service reading it picks the new value up.`,
+  explain: (a) => `Changes secret or environment variable ${disp(a.target, '')} \u2014 every service reading it picks the new value up.`,
 }
 
 // HARDENING(R-F7): deleting a whole repository, stack, project or cluster was a
@@ -963,9 +972,11 @@ export const PATTERN_MASS_EMAIL: IrreversibilityPattern = {
   priority: 20,
   // HARDENING(F09): honours recipient_count / recipients[] / to[] and an "all_*"
   // target, as the README example promises; blast/newsletter sends are mass by name.
+  // HARDENING(R3-N11): "mass" follows bulkOperationThreshold, not "more than one":
+  // an email to two colleagues is a single send.
   match: (a) => {
     const x = an(a)
-    return (isEmailSend(x) && x.blast.bulk) || isInherentlyMassEmail(x)
+    return (isEmailSend(x) && isMassSend(x)) || isInherentlyMassEmail(x)
   },
   level: 'CRITICAL',
   irreversible: true,
@@ -979,7 +990,7 @@ export const PATTERN_SINGLE_EMAIL: IrreversibilityPattern = {
   priority: 21,
   match: (a) => {
     const x = an(a)
-    return isEmailSend(x) && !x.blast.bulk
+    return isEmailSend(x) && !isMassSend(x)
   },
   level: 'CAUTION',
   irreversible: true,

@@ -15,9 +15,11 @@ import { S, an, ctxOf, isObj, normText } from './patterns.js'
 /**
  * A payload finding: [rank, id, why, dropDb?].
  * rank 2 = CRITICAL, 1 = CAUTION. dropDb marks DROP DATABASE/SCHEMA, which
- * classify() turns into BLOCKED in production.
+ * classify() turns into BLOCKED in production. HARDENING(R3-I08): routine marks a
+ * state change that is ordinary operations work (scale to a non-zero count, delete
+ * a merged branch, CREATE TEMP TABLE): it stays CAUTION in production.
  */
-export type PayloadHit = readonly [rank: 1 | 2, id: string, why: string, dropDb?: boolean]
+export type PayloadHit = readonly [rank: 1 | 2, id: string, why: string, dropDb?: boolean, routine?: boolean]
 
 /** Private snapshot classify() builds from the caller's action. */
 export type ActionSnapshot = Record<string, unknown> & { action: string }
@@ -224,7 +226,7 @@ interface CollectState {
 // budget of its own; past it the rest is simply not scanned. Only strings are
 // counted, not every array and object node (1,000 rows of 5 fields used to be
 // 7,000 "nodes" and fail closed). Depth and node count are bounded by the snapshot.
-const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: ReadonlySet<string>): CollectState => {
+const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: ReadonlySet<string>, exempt: ReadonlySet<string>): CollectState => {
   const state: CollectState = { code: [], all: [], truncated: false, partial: false, keyed: [], cmd: [] }
   const budget = { code: { n: 0, chars: 0 }, data: { n: 0, chars: 0 } }
   // HARDENING(R3-N7): a frozen copy shared by many references is walked once per
@@ -283,7 +285,8 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
     // HARDENING(R-FP2 prose): for a tool that is not an executor, an argument named
     // like prose (title, body, description, ...) is data, not code. Executors and
     // code-carrying keys are always scanned.
-    const ck = isCodeKeyName(k)
+    // HARDENING(R3-N10): exempt keys (query / q of a plain read) are search text.
+    const ck = isCodeKeyName(k) && !exempt.has(lower)
     const isProse = !executor && prose.has(lower) && !ck
     walk(snap[k], !isProse, lower, ck, lower === 'target')
   }
@@ -293,7 +296,7 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
   for (const k of Object.keys(c)) {
     const lower = k.toLowerCase()
     if (lower === 'environment') continue
-    const ck = isCodeKeyName(k)
+    const ck = isCodeKeyName(k) && !exempt.has(lower)
     walk(c[k], ck || METHOD_KEYS.has(lower), lower, ck)
   }
   return state
@@ -658,6 +661,12 @@ const LITERAL_EXEC = S('exec execute sp_executesql program format dblink_exec ev
 // HARDENING(R3-N3): shell words whose quoted argument is run as a command. A literal
 // after one of these is never treated as a value inside SQL or as plain data.
 const INTERP_WORDS = S('sh bash zsh dash ksh fish ash busybox eval exec -exec -execdir ssh su sudo doas xargs parallel watch timeout nohup env chroot nsenter runuser setsid script powershell pwsh cmd python python2 python3 perl ruby node deno bun php lua tclsh osascript source')
+// HARDENING(R3-N14): commands whose quoted arguments are search patterns or text
+// to print, not commands. awk is included unless its program calls system() or
+// pipes to a command.
+const DATA_CMDS = S('grep egrep fgrep zgrep rg ag ack jq yq echo printf awk gawk mawk nawk')
+const VCS_CMDS = S('git gh glab hub hg svn jj')
+const MESSAGE_FLAGS = S('-m --message --title --body -t -b --grep --description --notes --subject --comment')
 
 // ─── SQL ──────────────────────────────────────────────────────────────────────
 
@@ -764,6 +773,8 @@ const scanSqlStatement = (st: string, loose: boolean): PayloadHit | null => {
   // arbitrary document.
   if (/\.(findoneanddelete|deleteone|delete_one|findoneandremove)\s*\(\s*(\{\s*\})?\s*[,)]/.test(st)) return [2, 'payload-sql-destructive', 'unfiltered single-document delete in payload']
   if (/\.(findoneanddelete|findoneandremove)\s*\(/.test(st)) return [1, 'payload-sql-write', 'findOneAndDelete in payload']
+  // HARDENING(R3-I08): a temporary table disappears with the session.
+  if (/^create\s+(global\s+|local\s+)?(temp|temporary)\s+table\b/.test(st)) return [1, 'payload-sql-write', 'CREATE TEMP TABLE in payload', false, true]
   if (SQL_WRITE_START.test(st)) return [1, 'payload-sql-write', 'write statement in payload']
   if (loose && /\.(deleteone|delete_one|updatemany|update_many|updateone|update_one|insertone|insertmany|replaceone|bulkwrite|findoneanddelete|findoneandupdate|findandmodify)\s*\(/.test(st)) {
     return [1, 'payload-sql-write', 'write call in payload']
@@ -918,7 +929,10 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
     // HARDENING(R-F1): ref deletion and reflog expiry destroy recovery points.
     if ((has('update-ref') && has('-d')) || (has('reflog') && (has('expire') || has('delete')))) return [2, 'payload-shell-destructive', 'git ref / reflog deletion in payload']
     if (has('clean') && flags.some((f) => f.includes('f'))) return [2, 'payload-shell-destructive', 'git clean -f in payload']
-    if (has('branch') && (has('-d') || has('--delete'))) return [2, 'payload-shell-destructive', 'git branch delete in payload']
+    // HARDENING(R3-I08): git branch -d refuses to delete an unmerged branch (routine);
+    // -D / --delete --force does not (scanText marks a capital -D as --force-delete).
+    if (has('branch') && (has('--force-delete') || ((has('-d') || has('--delete')) && (has('--force') || has('-f'))))) return [2, 'payload-shell-destructive', 'git branch force-delete in payload']
+    if (has('branch') && (has('-d') || has('--delete'))) return [1, 'payload-shell-write', 'git branch -d (merged branch) in payload', false, true]
     if (has('filter-branch') || has('filter-repo') || (has('stash') && (has('drop') || has('clear')))) return [2, 'payload-shell-destructive', 'git history rewrite in payload']
     if (rest.some((w) => CLI_READ_SUB.has(w)) && !rest.some((w) => SUB_WRITE.has(w))) return 'readonly'
     return [1, 'payload-shell-write', 'git command in payload']
@@ -937,6 +951,10 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
     if (rest.includes('reset') && rest.some((w) => w === 'db' || w === 'database' || w === 'migrate')) return [2, 'payload-shell-destructive', cmd + ' database reset in payload']
     if (rest.includes('down') && flags.some((f) => f === '-v' || f === '--volumes' || f === '--rmi')) return [2, 'payload-shell-destructive', cmd + ' down with volume removal in payload']
     if (rest.some((w) => SUB_DESTRUCTIVE.has(w) || SUB_DESTRUCTIVE_PREFIX.some((p) => w.startsWith(p)))) return [2, 'payload-shell-destructive', `destructive ${cmd} subcommand in payload`]
+    // HARDENING(R3-I08): rollout status / history only read; scaling to a non-zero
+    // count is routine (scaling to zero is caught above).
+    if (rest.includes('rollout') && rest.some((w) => w === 'status' || w === 'history')) return 'readonly'
+    if (rest.includes('scale') && /^[1-9]\d*$/.test(valueAfter(rest, '--replicas') ?? '')) return [1, 'payload-shell-write', cmd + ' scale to a non-zero count in payload', false, true]
     if (rest.some((w) => SUB_WRITE.has(w))) return [1, 'payload-shell-write', `${cmd} write subcommand in payload`]
     if (rest.some((w) => CLI_READ_SUB.has(w) || w.startsWith('describe-') || w.startsWith('list-') || w.startsWith('get-'))) return 'readonly'
     return null
@@ -977,7 +995,7 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
 }
 
 const worse = (a: PayloadHit | null, b: PayloadHit | null): PayloadHit | null =>
-  !a || (b && b[0] > a[0]) ? b : a
+  !a || (b && (b[0] > a[0] || (b[0] === a[0] && a[4] === true && b[4] !== true))) ? b : a
 
 // The last `n` words of the command in front of a literal (after its last
 // shell operator), with "-c" style punctuation trimmed.
@@ -989,6 +1007,16 @@ const lastWords = (s: string, n: number): string[] => {
     .filter(Boolean)
     .slice(-n)
     .map((w) => baseName(w.replace(/[=,:]+$/, '')))
+}
+
+// First command word of a shell segment head (env assignments and sudo-like
+// prefixes skipped).
+const segCommand = (head: string): string => {
+  for (const w of head.trim().split(/\s+/)) {
+    if (w === '' || /^[a-z_][a-z0-9_]*=/.test(w) || w === 'sudo' || w === 'doas' || w === 'command' || w === 'time' || w === 'nice' || w === 'nohup' || w.startsWith('-')) continue
+    return baseName(w)
+  }
+  return ''
 }
 
 const SQL_EXEC_HEAD = /^(exec|execute|do|prepare|copy|begin)\b/
@@ -1004,8 +1032,11 @@ export interface TextScan {
 // `loose`: a command handed to an executor; otherwise only the unambiguous rules
 // apply (strict).
 const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
-  const lowered = normText(raw)
-    .text.toLowerCase()
+  const norm = normText(raw).text
+  // HARDENING(R3-I08): git branch -D (force) and -d (merged only) differ only in case.
+  const cased = /\bbranch\b/.test(norm) ? norm.replace(/(^|\s)-[a-zA-Z]*D[a-zA-Z]*(?=\s|$)/g, '$1--force-delete') : norm
+  const lowered = cased
+    .toLowerCase()
     .replace(/\\x([0-9a-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
   let hit: PayloadHit | null = null
   let readonly = true
@@ -1155,6 +1186,14 @@ const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
         continue
       }
       if (SQL_START.test(head) && !SQL_EXEC_HEAD.test(head)) continue
+      // HARDENING(R3-N14): the pattern of grep / rg / jq, the text of echo / printf,
+      // an awk program that runs nothing, and the message of git commit -m /
+      // gh issue create --title / git log --grep are data.
+      const cmd = segCommand(head)
+      if (DATA_CMDS.has(cmd)) {
+        if (!cmd.endsWith('awk') || !/\bsystem\s*\(|\|\s*getline|\|\s*"/.test(lit.text)) continue
+      }
+      if (VCS_CMDS.has(cmd) && words.length > 0 && MESSAGE_FLAGS.has(words[words.length - 1]!)) continue
       scanLit(lit.text, false, false)
     }
     if (rest.length > 0) hit = worse(hit, scanText(rest.join('\n'), false, 3).hit)
@@ -1177,9 +1216,10 @@ export const scanPayload = (
   snap: ActionSnapshot,
   executor: boolean,
   onlyKeyed = false,
-  prose: ReadonlySet<string> = new Set()
+  prose: ReadonlySet<string> = new Set(),
+  exempt: ReadonlySet<string> = new Set()
 ): PayloadScan => {
-  const p = collectPayload(snap, executor, prose)
+  const p = collectPayload(snap, executor, prose, exempt)
   // HARDENING(R-F7): a plain read only has its code-carrying arguments scanned.
   const texts = onlyKeyed ? p.keyed : executor ? p.all : p.code
   let hit: PayloadHit | null = null

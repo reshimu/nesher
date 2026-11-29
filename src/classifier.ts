@@ -60,6 +60,7 @@ const elevateLevel = (level: RiskLevel): RiskLevel => {
 }
 
 const NO_PROSE: ReadonlySet<string> = new Set()
+const READ_TEXT_KEYS: ReadonlySet<string> = new Set(['query', 'q'])
 
 /** HARDENING(R-FP2 prose): default thresholds.proseKeys. */
 export const DEFAULT_PROSE_KEYS: readonly string[] = ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
@@ -261,6 +262,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
 
   const x = analyze(snap)
   x.trust = thresholds.trustCallerContext
+  x.bulkThreshold = thresholds.bulkOperationThreshold
   if (thresholds.environment !== undefined) x.production = envIsProduction(thresholds.environment)
   ANALYSIS.set(snap, x)
   const ctx = ctxOf(snap)
@@ -428,10 +430,21 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   // was SAFE. Its code-carrying arguments (command, cmd, sql, query, script, code,
   // shell, exec, ...) are scanned whatever the name; its other arguments are data.
   let readOnlyPayload = false
+  // HARDENING(R3-I08): the payload finding that named the verdict is routine
+  // operations work (non-zero scale, merged-branch delete, CREATE TEMP TABLE).
+  let routinePayload = false
   const plainRead = patternId === 'read' && !any(x.set, SCANNED_READ_TOKENS)
   {
-    const scanned = plainRead ? (payload ?? scanPayload(snap, x.executor, true, prose)) : getPayload()
-    const p = plainRead ? { ...scanned, hit: scanned.keyedHit, truncated: false, readonly: false } : scanned
+    // HARDENING(R3-N10): a plain read named search / find / lookup / explain / grep
+    // (web_search, slack_search_messages, notion_search, explain_command) carries
+    // search text, not code: its arguments are not scanned. Any other plain read
+    // keeps scanning its code-carrying arguments except query / q (list_issues
+    // {query: 'DROP DATABASE'}). Neither applies when the name carries statements
+    // (sql, cypher, db, database, execute).
+    const statementName = any(x.set, ['sql', 'cypher', 'db', 'database', 'databases', 'execute', 'exec', 'statement', 'statements'])
+    const searchName = plainRead && !statementName && any(x.set, ['search', 'searches', 'find', 'lookup', 'explain', 'grep'])
+    const scanned = plainRead ? scanPayload(snap, x.executor, true, prose, statementName ? NO_PROSE : READ_TEXT_KEYS) : getPayload()
+    const p = plainRead ? { ...scanned, hit: searchName ? null : scanned.keyedHit, truncated: false, readonly: false } : scanned
     if (p.truncated && LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
       level = 'CRITICAL'
       escalate = true
@@ -442,7 +455,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
       explanation += ' Payload is too large or too deeply nested to inspect \u2014 failing closed.'
     }
     if (p.hit) {
-      const [rank, id, why, dropDb] = p.hit
+      const [rank, id, why, dropDb, routine] = p.hit
       if (dropDb && x.production) {
         level = 'BLOCKED'
         patternId = 'drop-production-db'
@@ -475,6 +488,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
                     ? 'WRITE'
                     : 'CODE_EXECUTION'
           heuristicUnknown = false
+          routinePayload = routine === true
           explanation = `'${disp(rawAction, '?')}' carries a ${rank === 2 ? 'destructive' : 'state-changing'} payload: ${why}.`
         }
       }
@@ -531,6 +545,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
   const skipProdElevation =
     (patternId === 'read' && plainRead) ||
     oneRecipient ||
+    routinePayload ||
     (patternId === 'generic-executor' && readOnlyPayload) ||
     (unknownFloorApplied && patternId === null) ||
     (thresholds.productionElevation === 'named' && unnamed)

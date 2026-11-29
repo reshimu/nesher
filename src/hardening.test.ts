@@ -156,7 +156,9 @@ describe('hardening (red-team findings)', () => {
     expect(readme.escalate).toBe(true)
     expect(readme.explanation).toMatch(/12000/)
     is({ action: 'send_email', target: 'list-7', context: { recipients: new Array(5000).fill('x@example.com') } }, 'CRITICAL')
-    is({ action: 'send_email', context: { to: 'a@example.com, b@example.com, c@example.com' } }, 'CRITICAL')
+    // R3-N11: mass follows bulkOperationThreshold (default 100); three recipients is a single send
+    is({ action: 'send_email', context: { to: 'a@example.com, b@example.com, c@example.com' } }, 'CAUTION')
+    is({ action: 'send_email', context: { to: 'a@example.com, b@example.com, c@example.com' } }, 'CRITICAL', { thresholds: { bulkOperationThreshold: 2 } })
     is({ action: 'send_email', target: 'all_customers' }, 'CRITICAL')
     is({ action: 'email_blast', target: 'newsletter' }, 'CRITICAL')
   })

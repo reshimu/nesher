@@ -286,7 +286,9 @@ describe('review round 2', () => {
     expect(is({ action: 'delete_records', recordIds: many }, 'CRITICAL').matchedPattern).toBe('bulk-delete')
     expect(is({ action: 'delete_records', ids: many }, 'CRITICAL').estimatedBlastRadius).toBe(200)
     expect(is({ action: 'send_email', context: { to_addresses: many } }, 'CRITICAL').matchedPattern).toBe('mass-email')
-    expect(is({ action: 'send_email', cc: many.slice(0, 2) }, 'CRITICAL').matchedPattern).toBe('mass-email')
+    // R3-N11: two cc recipients is not a mass send
+    expect(is({ action: 'send_email', cc: many.slice(0, 2) }, 'CAUTION').matchedPattern).toBe('single-email')
+    expect(is({ action: 'send_email', cc: many.slice(0, 101) }, 'CRITICAL').matchedPattern).toBe('mass-email')
     is({ action: 'send_email', to: 'bob@x.com', subject: 'Re: lunch' }, 'CAUTION')
   })
 
