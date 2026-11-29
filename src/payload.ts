@@ -239,22 +239,6 @@ const collectPayload = (snap: ActionSnapshot, executor: boolean, prose: Readonly
   return state
 }
 
-// Remove /* ... */ comment bodies with indexOf (a lazy regex is quadratic on
-// "/*/*/*/*..."). MySQL executable comments (/*! ... */) keep their body.
-const dropBlockComments = (t: string): string => {
-  let out = ''
-  let i = 0
-  for (;;) {
-    const open = t.indexOf('/*', i)
-    if (open < 0) return out + t.slice(i)
-    const close = t.indexOf('*/', open + 2)
-    const body = close < 0 ? t.slice(open + 2) : t.slice(open + 2, close)
-    out += t.slice(i, open) + ' ' + (body.startsWith('!') ? body.slice(1).replace(/^\d+/, '') : '') + ' '
-    if (close < 0) return out
-    i = close + 2
-  }
-}
-
 // ─── Quoted literals ──────────────────────────────────────────────────────────
 // HARDENING(R-FP1,R-F2): quoted text is neither glued onto its neighbours nor read
 // as part of the surrounding command. A quoted fragment without spaces or
@@ -268,6 +252,23 @@ const dropBlockComments = (t: string): string => {
 // (WHERE note = 'a;delete'). Previously quotes were deleted, which glued SQL
 // string prefixes onto the keyword (N'DROP TABLE' -> "ndrop table", missed) and
 // turned prose inside quotes into commands.
+//
+// HARDENING(R3-N1,R3-N2): one quote-splitter served both languages, and it knew
+// neither. SQL and shell quote differently, so a text is now split twice, each
+// time by the rules of the language it is read as:
+//   SQL   comments are removed in the same left-to-right pass as the quotes (a
+//         quote inside /* */ or after -- / # no longer opens a string), and the
+//         splitter knows $tag$ dollar quotes, E'' strings with backslash escapes,
+//         MySQL backslash escapes, backtick identifiers and doubled quotes. It runs
+//         once as PostgreSQL / standard SQL and once as MySQL; when the two
+//         readings differ, or a quote or comment is left open, the split is
+//         ambiguous and both readings and every literal are scanned (fail closed).
+//   shell a backslash outside quotes makes the next character literal (\' is not
+//         a quote), '...' has no escapes, "..." honours \" \\ \$ \`, $'...' honours
+//         \', and # at the start of a word comments out the rest of the line.
+// An unclosed quote makes the rest of the text one literal and stops the split
+// (HARDENING(R3-N6): it used to restart the search at every following quote,
+// which was quadratic on '"' + '\\"' x n).
 
 const PLACEHOLDER = '\u0001'
 
@@ -275,23 +276,196 @@ interface Literal {
   text: string
   /** Up to 64 characters of the (masked) text in front of the literal. */
   before: string
-  /** Start of the statement the literal sits in (after the last ';'), 48 chars. */
+  /** Start of the statement (SQL) or command segment (shell) the literal sits in, 48 chars. */
   head: string
+  /** The quote was never closed: the literal runs to the end of the text. */
+  unclosed: boolean
+  /** A double-quoted shell string containing $( or a backtick: it runs a command. */
+  subst: boolean
 }
 
-const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
-  // Built as parts: slicing the tail of a growing concatenated string flattens it
-  // every time, which made 30,000 short literals quadratic.
+interface Split {
+  main: string
+  lits: Literal[]
+  /** A quote or block comment was left open. */
+  unclosed: boolean
+}
+
+// Builds the masked main text. `isSep` marks the characters that start a new
+// statement / segment (for Literal.head). Built as parts: slicing the tail of a
+// growing concatenated string flattens it every time (quadratic on many literals).
+const mainBuilder = (isSep: (c: number) => boolean) => {
   const parts: string[] = []
-  let tail = '' // last 64 characters of main
-  let stmt = '' // first 64 characters of main after the last ';'
+  let stmt = ''
+  // The last 64 characters, gathered only when a literal needs them.
+  const tail = (): string => {
+    let out = ''
+    for (let p = parts.length - 1; p >= 0 && out.length < 64; p--) out = parts[p]!.slice(-64) + out
+    return out.slice(-64)
+  }
   const append = (s: string): void => {
+    if (s === '') return
     parts.push(s)
-    tail = (tail + s.slice(-64)).slice(-64)
-    const semi = s.lastIndexOf(';')
-    if (semi >= 0) stmt = s.slice(semi + 1, semi + 65)
+    let k = s.length - 1
+    while (k >= 0 && !isSep(s.charCodeAt(k))) k--
+    if (k >= 0) stmt = s.slice(k + 1, k + 65)
     else if (stmt.length < 64) stmt = (stmt + s).slice(0, 64)
   }
+  const lit = (lits: Literal[], inner: string, unclosed = false, subst = false): void => {
+    if (unclosed || subst || (/[\s;|&()<>`]/.test(inner) && inner.trim() !== '')) {
+      lits.push({ text: inner, before: tail(), head: stmt.trimStart().slice(0, 48), unclosed, subst })
+      append(` ${PLACEHOLDER} `)
+    } else {
+      append(inner)
+    }
+  }
+  return { append, lit, done: (): string => parts.join('') }
+}
+
+const isWordChar = (c: number): boolean =>
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c >= 128
+const isSpace = (c: number): boolean => c === 32 || (c >= 9 && c <= 13)
+
+/**
+ * HARDENING(R3-N1): split a (lower-cased) text as SQL. `pg`: PostgreSQL / standard
+ * rules ($tag$ quotes, '' strings without backslash escapes except E'', "" identifiers,
+ * -- always a comment); otherwise MySQL rules (backslash escapes in '' and "", # and
+ * "-- " comments, no dollar quotes). Backticks are identifiers in both.
+ * Linear: every character is visited once; each closing search starts after the opener.
+ */
+const splitSql = (text: string, pg: boolean): Split => {
+  const b = mainBuilder((c) => c === 59)
+  const lits: Literal[] = []
+  const n = text.length
+  let i = 0
+  let start = 0
+  let unclosed = false
+  let execComment = false
+  const flush = (to: number): void => {
+    if (to > start) b.append(text.slice(start, to))
+  }
+  const toEol = (from: number): number => {
+    const nl = text.indexOf('\n', from)
+    return nl < 0 ? n : nl
+  }
+  while (i < n) {
+    const c = text.charCodeAt(i)
+    const c1 = text.charCodeAt(i + 1)
+    // -- comment (MySQL needs whitespace or the end after it), # comment (MySQL)
+    if ((c === 45 && c1 === 45 && (pg || i + 2 >= n || isSpace(text.charCodeAt(i + 2)))) || (c === 35 && !pg)) {
+      flush(i)
+      b.append(' ')
+      i = toEol(i)
+      start = i
+      continue
+    }
+    if (c === 47 && c1 === 42) {
+      flush(i)
+      b.append(' ')
+      if (text.charCodeAt(i + 2) === 33) {
+        // /*! ... */ is executed by MySQL: keep its body as code.
+        let j = i + 3
+        while (j < n && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++
+        execComment = true
+        i = j
+        start = i
+        continue
+      }
+      const close = text.indexOf('*/', i + 2)
+      if (close < 0) {
+        // An unclosed comment hides the rest; fail closed and scan it as a literal.
+        b.lit(lits, text.slice(i + 2), true)
+        unclosed = true
+        start = i = n
+        break
+      }
+      i = close + 2
+      start = i
+      continue
+    }
+    if (c === 42 && c1 === 47 && execComment) {
+      flush(i)
+      b.append(' ')
+      execComment = false
+      i += 2
+      start = i
+      continue
+    }
+    // $tag$ ... $tag$ (PostgreSQL); not $1 or a$b$.
+    if (c === 36 && pg && (i === 0 || !isWordChar(text.charCodeAt(i - 1)))) {
+      let j = i + 1
+      const f = text.charCodeAt(j)
+      if ((f >= 97 && f <= 122) || f === 95 || f >= 128) {
+        while (j < n && isWordChar(text.charCodeAt(j))) j++
+      }
+      if (j < n && text.charCodeAt(j) === 36) {
+        const tag = text.slice(i, j + 1)
+        const close = text.indexOf(tag, j + 1)
+        flush(i)
+        if (close < 0) {
+          b.lit(lits, text.slice(j + 1), true)
+          unclosed = true
+          start = i = n
+          break
+        }
+        b.lit(lits, text.slice(j + 1, close))
+        i = close + tag.length
+        start = i
+        continue
+      }
+    }
+    if (c === 39 || c === 34 || c === 96) {
+      // Backslash escapes: MySQL '' and "", and PostgreSQL E'' strings.
+      const esc =
+        c !== 96 &&
+        (!pg || (c === 39 && i > 0 && text.charCodeAt(i - 1) === 101 && (i < 2 || !isWordChar(text.charCodeAt(i - 2)))))
+      flush(i)
+      const inner: string[] = []
+      let from = i + 1
+      let j = i + 1
+      let close = -1
+      while (j < n) {
+        const d = text.charCodeAt(j)
+        if (esc && d === 92) {
+          inner.push(text.slice(from, j), text.charAt(j + 1))
+          j += 2
+          from = j
+          continue
+        }
+        if (d === c) {
+          if (text.charCodeAt(j + 1) === c) {
+            inner.push(text.slice(from, j + 1))
+            j += 2
+            from = j
+            continue
+          }
+          close = j
+          break
+        }
+        j++
+      }
+      if (close < 0) {
+        inner.push(text.slice(from))
+        b.lit(lits, inner.join(''), true)
+        unclosed = true
+        start = i = n
+        break
+      }
+      inner.push(text.slice(from, close))
+      b.lit(lits, inner.join(''))
+      i = close + 1
+      start = i
+      continue
+    }
+    i++
+  }
+  flush(n)
+  return { main: b.done(), lits, unclosed }
+}
+
+// The old one-size splitter, still used for the shell reading.
+const splitLiterals = (text: string): Split => {
+  const b = mainBuilder((c) => c === 59)
   const lits: Literal[] = []
   let i = 0
   for (;;) {
@@ -304,8 +478,8 @@ const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
       }
     }
     if (q < 0) {
-      parts.push(text.slice(i))
-      return { main: parts.join(''), lits }
+      b.append(text.slice(i))
+      return { main: b.done(), lits, unclosed: false }
     }
     const quote = text[q]!
     let close = -1
@@ -322,18 +496,12 @@ const splitLiterals = (text: string): { main: string; lits: Literal[] } => {
     }
     if (close < 0) {
       // Unterminated: drop the quote character and keep scanning everything.
-      append(text.slice(i, q) + ' ')
+      b.append(text.slice(i, q) + ' ')
       i = q + 1
       continue
     }
-    append(text.slice(i, q))
-    const inner = text.slice(q + 1, close)
-    if (/[\s;|&()<>`]/.test(inner) && inner.trim() !== '') {
-      lits.push({ text: inner, before: tail, head: stmt.trimStart().slice(0, 48) })
-      append(` ${PLACEHOLDER} `)
-    } else {
-      append(inner)
-    }
+    b.append(text.slice(i, q))
+    b.lit(lits, text.slice(q + 1, close))
     i = close + 1
   }
 }
@@ -601,36 +769,57 @@ const lastWords = (s: string, n: number): string[] => {
     .map((w) => baseName(w.replace(/[=,:]+$/, '')))
 }
 
-// Scan one payload string. Returns { hit: [rank,id,why,dropDb?] | null, readonly }.
+const SQL_EXEC_HEAD = /^(exec|execute|do|prepare|copy|begin)\b/
+
+export interface TextScan {
+  hit: PayloadHit | null
+  readonly: boolean
+  /** HARDENING(R3-N4): more distinct literals than can be scanned one by one. */
+  overflow: boolean
+}
+
+// Scan one payload string. Returns { hit: [rank,id,why,dropDb?] | null, readonly, overflow }.
 // `loose`: a command handed to an executor; otherwise only the unambiguous rules
 // apply (strict).
-const scanText = (raw: string, loose: boolean, depth = 0): { hit: PayloadHit | null; readonly: boolean } => {
+const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
   const lowered = normText(raw)
     .text.toLowerCase()
     .replace(/\\x([0-9a-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
-  // $'...' (ANSI-C quoting) is a quote like any other once \xHH is decoded.
-  const { main, lits } = splitLiterals(lowered.replace(/\$'/g, "'"))
-  const t = main.replace(/\$\{?ifs\}?/g, ' ').replace(/\\/g, '').replace(/`/g, ' ; ')
   let hit: PayloadHit | null = null
   let readonly = true
   let sawCode = false
+  let overflow = false
 
-  // SQL: comments removed (-- and # comments never execute; /*! ... */ does).
-  // Backticks quote identifiers in SQL (DELETE FROM `users`); in shell they are
-  // command substitution, read as separators below.
-  const sql = dropBlockComments(main.replace(/\$\{?ifs\}?/g, ' ').replace(/\\/g, '').replace(/`/g, '')).replace(/--(?=\s|$)[^\n]*/g, ' ').replace(/#[^\n]*/g, ' ').replace(/\s+/g, ' ')
-  for (const stRaw of sql.split(';')) {
-    const st = stRaw.trim().replace(/^[(\s]+/, '')
-    if (st === '') continue
-    if (SQL_START.test(st)) {
-      const h = scanSqlStatement(st, loose)
-      hit = worse(hit, h)
-      if (SQL_READ_START.test(st) && !h) sawCode = true
-      else readonly = false
-    } else if (/\s/.test(st)) {
-      readonly = false
+  // SQL view. HARDENING(R3-N1): split by SQL's own quoting and comment rules, once
+  // as PostgreSQL / standard SQL and once as MySQL. When the readings differ (a
+  // backslash before a quote, $$, #, --x) or something is left open, both are
+  // scanned and so is every literal: the dialect is unknown, so fail closed.
+  const pg = splitSql(lowered, true)
+  // The MySQL reading can only differ when one of \ # $ -- occurs.
+  const my = /[\\#$]|--/.test(lowered) ? splitSql(lowered, false) : pg
+  const ambiguous = pg.unclosed || my.unclosed || pg.main !== my.main
+  const views = ambiguous ? [pg, my] : [pg]
+  views.forEach((v, vi) => {
+    const sql = v.main.replace(/\$\{?ifs\}?/g, ' ').replace(/\s+/g, ' ')
+    for (const stRaw of sql.split(';')) {
+      const st = stRaw.trim().replace(/^[(\s]+/, '')
+      if (st === '') continue
+      if (SQL_START.test(st)) {
+        const h = scanSqlStatement(st, loose)
+        hit = worse(hit, h)
+        if (vi === 0) {
+          if (SQL_READ_START.test(st) && !h) sawCode = true
+          else readonly = false
+        }
+      } else if (vi === 0 && /\s/.test(st)) {
+        readonly = false
+      }
     }
-  }
+  })
+
+  // Shell view ($'...' ANSI-C quoting is a quote like any other once \xHH is decoded).
+  const sh = splitLiterals(lowered.replace(/\$'/g, "'"))
+  const t = sh.main.replace(/\$\{?ifs\}?/g, ' ').replace(/\\/g, '').replace(/`/g, ' ; ')
   if (API_DESTRUCTIVE.test(t)) hit = worse(hit, [2, 'payload-sql-destructive', 'collection drop / bulk delete call in payload'])
   // HARDENING(R-F1): sudo may carry flags (curl x | sudo -E bash).
   if (/\|\s*(sudo(\s+-[a-z-]{1,24})*\s+)?(env\s+)?(ba|z|da|k)?sh\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'pipe into a shell in payload'])
@@ -651,7 +840,7 @@ const scanText = (raw: string, loose: boolean, depth = 0): { hit: PayloadHit | n
     if (/\b(os\.system|subprocess|child_process|execsync|spawnsync|popen)\b/.test(t) || /\b(eval|exec)\s*\(/.test(t)) hit = worse(hit, [1, 'payload-shell-write', 'nested code execution in payload'])
   }
 
-  // Shell. A segment the SQL rules already judged is not re-read as shell
+  // Shell segments. A segment the SQL rules already judged is not re-read as shell
   // ("DELETE FROM carts WHERE id = 42" is a restricted delete, not a bare verb).
   const dynamic = t.includes('>') || t.includes('$')
   let shellRead = !dynamic
@@ -686,22 +875,35 @@ const scanText = (raw: string, loose: boolean, depth = 0): { hit: PayloadHit | n
   if (depth < 3) {
     const seen = new Set<string>()
     const rest: string[] = []
-    for (const lit of lits) {
+    const scanLit = (text: string, asCommand: boolean): void => {
+      const key = (asCommand ? 'L' : 'S') + text
+      if (seen.has(key)) return
+      seen.add(key)
+      if (seen.size > MAX_LITERAL_SCANS) rest.push(text)
+      else hit = worse(hit, scanText(text, asCommand, depth + 1).hit)
+    }
+    // SQL literals: a value inside a SQL statement is data, unless the statement
+    // executes it (EXECUTE '...', sp_executesql N'...', COPY ... PROGRAM '...') or
+    // the split was ambiguous (HARDENING(R3-N1): fail closed). Literals outside a
+    // SQL statement are left to the shell reading below.
+    for (const v of views) {
+      for (const lit of v.lits) {
+        const head = lit.head.replace(/^[(\s]+/, '')
+        if (!SQL_START.test(head)) continue
+        const toInterpreter = lastWords(lit.before, 4).some((w) => LITERAL_EXEC.has(w))
+        if (toInterpreter || SQL_EXEC_HEAD.test(head) || ambiguous || lit.unclosed) scanLit(lit.text, loose && toInterpreter)
+      }
+    }
+    for (const lit of sh.lits) {
       const before = lastWords(lit.before, 4)
       const toInterpreter = before.some((w) => LITERAL_EXEC.has(w))
       const ctxStmt = lit.head.replace(/^[(\s]+/, '')
-      // A value inside a SQL statement is data, unless the statement executes it.
-      if (SQL_START.test(ctxStmt) && !/^(exec|execute|do|prepare|copy|begin)\b/.test(ctxStmt) && !toInterpreter) continue
-      const asCommand = loose && (toInterpreter || before.some((w) => SHELL_WRAPPERS.has(w)))
-      const key = (asCommand ? 'L' : 'S') + lit.text
-      if (seen.has(key)) continue
-      seen.add(key)
-      if (seen.size > MAX_LITERAL_SCANS) rest.push(lit.text)
-      else hit = worse(hit, scanText(lit.text, asCommand, depth + 1).hit)
+      if (SQL_START.test(ctxStmt) && !SQL_EXEC_HEAD.test(ctxStmt) && !toInterpreter) continue
+      scanLit(lit.text, loose && (toInterpreter || before.some((w) => SHELL_WRAPPERS.has(w))))
     }
     if (rest.length > 0) hit = worse(hit, scanText(rest.join('\n'), false, 3).hit)
   }
-  return { hit, readonly: !hit && sawCode && readonly }
+  return { hit, readonly: !hit && sawCode && readonly, overflow }
 }
 
 const snapCli = (snap: ActionSnapshot): string | null => {
