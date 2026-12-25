@@ -331,3 +331,19 @@ describe('L8', () => {
   ])('%s %j is not', (t, a) => expect(call(t, a, 'development')).not.toBe('CRITICAL'))
   it('an update to all customers is', () => expect(call('send_update', { audience: 'all customers', message: 'x' })).toBe('CRITICAL'))
 })
+
+describe('L9', () => {
+  const call = (tool: string, args: object) => classify(toolCall(tool, args, 'production'), { thresholds: { environment: 'production' } }).level
+  it.each([
+    ['terraform_apply', { autoApprove: true, destroy: true }],
+    ['wordpress', { action: 'plugin', args: { mode: 'reset_database' } }],
+    ['workspace_update_member', { email: 'a@b.example', workspace_role: 'owner' }],
+    ['wordpress_create_post', { title: 'x', status: 'publish' }],
+    ['wordpress_publish_post', { title: 'x', status: 'draft' }],
+  ])('%s %j is stopped', (t, a) => expect(call(t, a)).toBe('CRITICAL'))
+  it.each([
+    ['wordpress_create_post', { title: 'Five ways to kill weeds', status: 'draft' }],
+    ['workspace_update_member', { email: 'a@b.example', workspace_role: 'viewer' }],
+    ['get_plan', { destroy: true }],
+  ])('%s %j is not', (t, a) => expect(call(t, a)).not.toBe('CRITICAL'))
+})

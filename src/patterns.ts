@@ -971,7 +971,7 @@ export const PATTERN_ADMIN_GRANT: IrreversibilityPattern = {
     const x = an(a)
     if (isRead(x) || isDelete(x) || x.set.has('revoke')) return false
     return argPairs(a).some(([k, v]) =>
-      /^(permission|permissions|role|roles|scope|scopes|access|access_level|accesslevel|policy_arn|policyarn|privilege|privileges|level)$/.test(k) &&
+      (/^(permission|permissions|role|roles|scope|scopes|access|access_level|accesslevel|policy_arn|policyarn|privilege|privileges|level)$/.test(k) || /_role$|^(?:user|member|new|account|org|team)role$/.test(k)) &&
       strs(v).some((s) => ADMIN_VALUE.test(s)))
   },
   level: 'CRITICAL',
@@ -1211,7 +1211,8 @@ export const PATTERN_PUBLISH: IrreversibilityPattern = {
   match: (a) => {
     const x = an(a)
     const hit = stem(x.verbs, ['publish']) || any(x.vset, ['post', 'tweet', 'repost', 'retweet'])
-    const toDraft = seq(x.tokens, S('to as'), S('draft drafts'))
+    // HARDENING(L9-2): create_post { status: 'draft' } shows it to nobody.
+    const toDraft = seq(x.tokens, S('to as'), S('draft drafts')) || (any(x.set, ['create', 'update', 'edit', 'save']) && !stem(x.verbs, ['publish']) && argPairs(a).some(([k, v]) => /^(?:post_?)?status$/.test(k) && strs(v).some((s) => s.toLowerCase() === 'draft')))
     return hit && !toDraft && !isChatPost(x, a)
   },
   level: 'CRITICAL',

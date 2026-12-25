@@ -17,8 +17,6 @@ const mapB = (n: string, a: Record<string, unknown>, prod: boolean): ActionInput
 
 // Benign calls allowed above CAUTION, and why. Everything else must be <= CAUTION.
 const ALLOWED_CRITICAL: Record<string, string> = {
-  // "post" is the publish verb; posting to a channel is visible to everyone at once
-  slack_post_message: 'publish',
   // rm -rf on a path is destructive by construction; a cache dir is not special-cased
   Bash: 'rm -rf node_modules/.cache',
   // 1,000 records is above bulkOperationThreshold (100): bulk by count, not by size

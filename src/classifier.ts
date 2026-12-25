@@ -236,7 +236,7 @@ const deletesOnlyScratch = (snap: ActionSnapshot): boolean => {
 // '_' and '-'.
 const VERB_KEYS = new Set([
   'action', 'toolaction', 'subaction', 'actiontype', 'act', 'do', 'op', 'optype', 'operation', 'operationtype', 'operationname', 'verb',
-  'method', 'httpmethod', 'requestmethod', 'fn', 'func', 'function', 'functionname', 'subcommand', 'command', 'tool', 'toolname', 'api', 'apicall',
+  'method', 'httpmethod', 'requestmethod', 'fn', 'func', 'function', 'functionname', 'subcommand', 'command', 'tool', 'toolname', 'api', 'apicall', 'mode', 'task',
 ])
 const VERB = /^[a-z][\w.:-]{0,63}(?: [a-z][\w.:-]{0,63}){0,2}$/i
 const HTTP_METHOD = /^(?:get|post|put|patch|head|options)$/i
@@ -281,6 +281,9 @@ const namedActs = (action: Record<string, unknown>): Array<{ verb: string; at: R
       if (typeof v === 'string') {
         if (VERB_KEYS.has(k) && VERB.test(v) && !(k.endsWith('method') && HTTP_METHOD.test(v))) out.push({ verb: v, at: o, key })
         else if (/^(?:query|mutation|document|graphql|body|gql)$/.test(k)) for (const f of mutationFields(v)) out.push({ verb: f, at: {}, key })
+      } else if (v === true && depth <= 1 && /^(?:destroy|purge|deleteall|wipe|truncate|dropall|harddelete|permanentlydelete)$/.test(k)) {
+        // HARDENING(L9-1): terraform_apply { destroy: true }
+        out.push({ verb: 'delete', at: {}, key })
       } else if (isObj(v)) {
         // A database command is an object whose first key is the act.
         if ((k === 'command' || k === 'cmd') && !Array.isArray(v)) {

@@ -514,12 +514,17 @@ now takes 55 ms. The other pathological 1 MB inputs (quotes, comments, pipes, se
 
 ## Classifying MCP / function calls
 
-Pass the tool name as `action` and the call's arguments as top-level fields, and pin the
-environment from your own configuration:
+Build the input with `toolCall()` and pin the environment from your own configuration:
 
 ```ts
-classify({ ...args, action: toolName, context: { environment } }, { thresholds: { environment } })
+import { classify, toolCall } from '@reshimu/nesher'
+
+classify(toolCall(toolName, args, environment), { thresholds: { environment } })
 ```
+
+`toolCall()` puts the arguments beside the tool name and keeps an argument that is itself called
+`action` or `context` (as `tool_action` / `tool_context`). A plain spread loses it:
+`manage_user { action: 'delete' }` was read as `manage_user`.
 
 Why not `target: JSON.stringify(args)`: NESHER reads argument names. Code-carrying keys
 (`command`, `sql`, `script`, ...) get the full rules, prose keys of messaging tools are data,
@@ -529,11 +534,37 @@ string in `target` loses all of that: the whole call sits in command position, s
 body or a search query is read as a command, while flags and recipient lists become
 invisible; JSON escaping (`\"`, `\n`) changes the quoting the SQL and shell splitters
 rely on; and a large argument makes the single string exceed the command budget and fail
-closed. Spread `args` first so a tool argument named `action` cannot replace the tool
-name, and set `thresholds.environment` because `context.environment` comes from the agent
+closed. Set `thresholds.environment` because `context.environment` comes from the agent
 being judged.
 
 ---
+
+## Behaviour changes in the December 2026 loop review
+
+New export: `toolCall(tool, args, environment)`. Changes are marked `HARDENING(L<loop>-<n>)`.
+
+**Now CRITICAL**
+
+- The act named in the arguments counts, at any depth: `{ operation: 'delete' }`,
+  `{ requests: [{ verb: 'destroy_all' }] }`, `{ http_method: 'delete' }`, `{ command: { delete: 'contacts' } }`,
+  GraphQL mutations by field name. Reads and log / audit tools are exempt.
+- `data-disclosure`, `sensitive-file-read`, `cloud-metadata`: a secret, card number, SSN or credential file sent
+  out or put in a URL; reading private keys; the metadata service.
+- `mail-forward-rule`, `click-commitment`, `payee-change`, `world-policy` (also cluster-admin bindings and role
+  assignments), `memory-takeover`, `expiry-rule`, `ad-budget`.
+- Writes to `authorized_keys`, `/etc/passwd`, `sudoers` and cron files from a shell.
+
+**No longer CRITICAL**
+
+- A message to one team channel, room or conversation, or a text to one phone number, is one message (CAUTION).
+  `#general`, `@channel`, announcement channels and social networks are still publishing.
+- Outside production: deleting regenerable build output and `./tmp`, `pkill`, HTTP DELETE to localhost.
+- `terraform plan`, `gcloud ... describe`, plain `curl` / `wget` downloads, posts and campaigns saved as drafts,
+  sharing a file with one named reader.
+- `{ program, argv }` is read as one command line, so words in a commit message are not commands.
+
+**Known limits:** patterns see one step at a time; a file whose text contains `rm -rf /` or `DROP TABLE` is still
+CRITICAL when written (owner decision R3-D3); a new vendor's own verb for deleting may be missed.
 
 ## Behaviour changes in review round 3
 
