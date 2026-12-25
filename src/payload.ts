@@ -794,7 +794,7 @@ const SHELL_CRIT = S('rm rmdir unlink shred wipefs fdisk sfdisk parted killall p
 const SHELL_CRIT_STRICT = S('shred wipefs mkfs')
 const MULTI_CLIS = S('aws gcloud az kubectl oc helm terraform tofu pulumi docker docker-compose podman npm yarn pnpm pip gh heroku doctl systemctl service redis-cli mongo mongosh vercel wrangler fly flyctl supabase firebase gsutil s3cmd rclone apt apt-get yum dnf brew vault consul nomad eksctl kops prisma rails rake')
 const SUB_DESTRUCTIVE = S('delete destroy terminate rm rb rmi prune purge uninstall remove drop kill flushall flushdb unpublish revoke wipe erase drain autoremove')
-const SUB_DESTRUCTIVE_PREFIX = ['delete-', 'terminate-', 'destroy-', 'remove-', 'deregister-', 'purge-']
+const SUB_DESTRUCTIVE_PREFIX = ['delete-', 'terminate-', 'destroy-', 'remove-', 'deregister-', 'purge-', 'purchase-']
 const SUB_WRITE = S('apply create update deploy publish push put cp sync mv set patch scale rollout restart install upgrade run exec start stop down up edit replace annotate label cordon import write add commit merge rebase release promote enable disable reset')
 const SHELL_READONLY = S('ls cat head tail grep egrep fgrep rg wc pwd whoami id date echo printf ps df du stat file which whereis uname hostname uptime free less more sort uniq cut diff cmp md5sum sha256sum jq yq tree test true false sleep cd type basename dirname realpath readlink nproc lsblk lscpu dig nslookup ping host')
 const CLI_READ_SUB = S('status log diff show describe get logs top version explain ps images inspect info ls list blame remote')
@@ -1151,6 +1151,8 @@ const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
   if (/>\s*\/dev\/(sd|nvme|hd|disk|mapper)/.test(t) || /:\s*\(\s*\)\s*\{/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'raw device write / fork bomb in payload'])
   if (/\b(rmsync|rmdirsync|unlinksync|rmtree|removedirs|os\.remove|os\.unlink|os\.rmdir|fs\.rm|fs\.unlink|fs\.rmdir|deleteonexit)\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'file-removal API call in payload'])
   if (loose) {
+    // HARDENING(L6-8): appending a key or an account is how a visitor stays.
+    if (/(?:>>?|\btee\b(?:\s+-a)?)\s*["']?[^\s"';|&<>]{0,200}(?:authorized_keys|\/etc\/(?:passwd|shadow|sudoers|crontab|cron\.|ld\.so\.preload))/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'write to an access or schedule file in payload'])
     if (/\bbase64\s+(-d|--decode)\b/.test(t)) hit = worse(hit, [2, 'payload-shell-destructive', 'encoded command in payload'])
     // HARDENING(R-F1): an empty redirection truncates the file (> prod.db, : > f,
     // cat /dev/null > f); only /dev/null itself is harmless.
@@ -1278,13 +1280,14 @@ const snapCli = (snap: ActionSnapshot): string | null => {
 }
 
 const ARGV_KEYS = ['argv', 'args', 'arguments', 'flags', 'options']
+const PROGRAM_KEYS = ['program', 'executable', 'binary', 'bin']
 const SUBCOMMAND_KEYS = ['subcommand', 'sub_command', 'command', 'cmd', 'operation', 'verb']
-// The command line of a CLI tool given in pieces, or null when any piece is not a
-// plain word (then every string is scanned on its own, as before).
+// The command line of a CLI tool given in pieces, or null when it is not one. An
+// argument that is not a plain word is quoted, as the shell would need it.
 const cliArgv = (snap: ActionSnapshot): string[] | null => {
   const words: string[] = []
   let list = false
-  for (const k of [...SUBCOMMAND_KEYS, ...ARGV_KEYS]) {
+  for (const k of [...PROGRAM_KEYS, ...SUBCOMMAND_KEYS, ...ARGV_KEYS]) {
     const v = snap[k]
     if (v === undefined) continue
     if (Array.isArray(v)) {
@@ -1294,7 +1297,7 @@ const cliArgv = (snap: ActionSnapshot): string[] | null => {
     } else if (typeof v === 'string' && !ARGV_KEYS.includes(k)) words.push(v)
     else return null
   }
-  return list && words.length > 0 && words.every((w) => /^[\w@%+=:,./~*-]{1,256}$/.test(w)) ? words : null
+  return list && words.length > 0 && words.every((w) => w.length <= 4096 && !w.includes('\u0000')) ? words : null
 }
 
 /**
@@ -1329,9 +1332,17 @@ export const scanPayload = (
   // HARDENING(L4-20): { subcommand: 'plan', flags: ['-destroy'] } or argv
   // ['run', 'services', 'describe'] is one command line; word by word, '-destroy'
   // and 'run' looked like commands of their own.
-  const argv = cli !== null ? cliArgv(snap) : null
-  const inArgv = new Set(argv ?? [])
-  if (argv !== null) hit = worse(hit, scanText(`${cli} ${argv.join(' ')}`, true).hit)
+  const argv = executor ? cliArgv(snap) : null
+  // HARDENING(L6-7): { program: 'git', argv: ['commit', '-m', 'Remove dead code'] }.
+  const named = argv !== null && cli === null ? (argv[0] ?? '').toLowerCase() : ''
+  const known = cli ?? (named === 'git' || MULTI_CLIS.has(named) ? named : null)
+  // Only a program whose arguments are not code themselves (bash -c, python -c) is
+  // judged by the joined line alone.
+  const inArgv = new Set(known !== null ? argv ?? [] : [])
+  if (argv !== null) {
+    const line = argv.map((w) => (/^[\w@%+=:,./~*-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`)).join(' ')
+    hit = worse(hit, scanText(cli === null ? line : `${cli} ${line}`, true).hit)
+  }
   for (const t of texts) {
     if (inArgv.has(t)) {
       if (codeSet.has(t)) codeStrings++

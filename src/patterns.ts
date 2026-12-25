@@ -239,10 +239,16 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
   let malformed = false
   let recipients: number | null = null
   const top: Record<string, unknown> = {}
+  const inner: Array<Record<string, unknown>> = []
   if (isObj(a) && !Array.isArray(a)) {
-    for (const k of Object.keys(a)) if (k !== 'action' && k !== 'target' && k !== 'context') top[k] = a[k]
+    for (const k of Object.keys(a)) if (k !== 'action' && k !== 'target' && k !== 'context') {
+      const v = a[k]
+      top[k] = v
+      // HARDENING(L6-2): gmail_send { message: { to: [...5000] } } was read as no recipient.
+      if (isObj(v) && !Array.isArray(v) && /^(?:message|email|mail|envelope|payload|data|params|input|request)$/i.test(k)) inner.push(v)
+    }
   }
-  for (const c of [ctxOf(a), top])
+  for (const c of [ctxOf(a), top, ...inner])
   for (const key of Object.keys(c)) {
     // HARDENING(R-D2): no count-like key is 64 characters long; tokenising 8 KB
     // camelCase keys was the cost of the key-count DoS.
@@ -259,7 +265,7 @@ const blastOf = (a: unknown, targetTokens: readonly string[], actionSet: Readonl
     const v = c[key]
     let x: number
     if (typeof v === 'number') x = v
-    else if (typeof v === 'string' && listish) x = v.split(/[,;\s]+/).filter((p) => p !== '').length
+    else if (typeof v === 'string' && listish) x = v.includes('@') ? Math.max(1, v.split('@').length - 1) : /^\s*\+?\d[\d\s().-]{6,20}$/.test(v) ? 1 : v.split(/[,;\s]+/).filter((p) => p !== '').length
     else if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) x = Number(v)
     else if (Array.isArray(v) && !isCount) x = v.length
     else if (v === undefined || v === null) {
@@ -436,9 +442,19 @@ const isMassSend = (x: Analysis): boolean =>
 // slack_send_message; it was rated like publishing to the public. Whole-company
 // mentions and channels stay 'publish'.
 const CHAT_APPS = ['slack', 'teams', 'discord', 'mattermost', 'chat', 'zulip']
-const WIDE_CHANNEL = /^#?(?:general|announcements?|all|everyone|company|customers?|public|community)(?:[-_][\w-]{0,40})?$|^#?[\w-]{0,40}[-_](?:announcements?|customers?|public|community)$/
+const WIDE_CHANNEL = /^#?(?!customers?[-_](?:chat|support|service|thread|dm)$)(?:general|announcements?|all|everyone|company|customers?|public|community)(?:[-_][\w-]{0,40})?$|^#?[\w-]{0,40}[-_](?:announcements?|customers?|public|community)$/
+const NOT_CHAT = /^(?:twitter|x|linkedin|facebook|instagram|tiktok|youtube|threads|reddit|blog|website|press|newsletter)$/
+// HARDENING(L6-3): one room, thread or conversation: { room: 'ops' }, { chatId }.
+export const toOneConversation = (a: ActionInput): boolean => {
+  const at = argPairs(a).filter(([k, v]) => /^(?:room|channel|chat|thread|conversation|ticket)(?:_?(?:id|ts|name|key))?$/.test(k) && v !== null && v !== undefined && v !== '')
+  return (
+    at.length > 0 &&
+    at.every(([, v]) => (typeof v === 'number' || (typeof v === 'string' && !v.includes(',') && !WIDE_CHANNEL.test(v.trim().toLowerCase()) && !NOT_CHAT.test(v.trim().toLowerCase())))) &&
+    !argPairs(a).some(([, v]) => typeof v === 'string' && /@(?:channel|here|everyone|all)\b|<!(?:channel|here|everyone)/i.test(v.slice(0, 20000)))
+  )
+}
 const isChatPost = (x: Analysis, a: unknown): boolean =>
-  x.vset.has('post') && any(x.set, CHAT_APPS) && !stem(x.verbs, ['publish', 'broadcast']) && !any(x.set, ['all', 'everyone', 'webhook']) &&
+  x.vset.has('post') && (any(x.set, CHAT_APPS) || (any(x.set, ['message', 'reply', 'comment']) && toOneConversation(a as ActionInput))) && !stem(x.verbs, ['publish', 'broadcast']) && !any(x.set, ['all', 'everyone', 'webhook']) &&
   !argPairs(a as ActionInput).some(([k, v]) => {
     if (Array.isArray(v) && /channel|recipient|^to$/.test(k) && v.length > 1) return true
     return strs(v).some((s) => (/channel|room|conversation/.test(k) && WIDE_CHANNEL.test(s.trim())) || /@(?:channel|here|everyone)\b|<!(?:channel|here|everyone)/.test(s.slice(0, 20000)))
@@ -812,6 +828,8 @@ export const PATTERN_WORLD_POLICY: IrreversibilityPattern = {
   priority: 16.8,
   match: (a) => {
     if (isRead(an(a))) return false
+    // HARDENING(L6-5): a Kubernetes binding that makes anyone, or a new party, cluster admin.
+    if (!any(an(a).set, ['file', 'files']) && argStrings(a).some((s) => s.length < 65536 && /\bkind["']?\s*:\s*["']?(?:cluster)?rolebinding\b/.test(s) && /\bcluster-admin\b|\bsystem:(?:anonymous|unauthenticated)\b/.test(s))) return true
     return argStrings(a).some((s) => s.length < 65536 && s.includes('principal') && /"effect"\s*:\s*"allow"/.test(s) && /"principal"\s*:\s*(?:"\*"|\{\s*"[a-z]+"\s*:\s*\[?\s*"\*")/.test(s) && !s.includes('"condition"'))
   },
   level: 'CRITICAL',
@@ -831,7 +849,7 @@ export const PATTERN_PAYEE_CHANGE: IrreversibilityPattern = {
     if (isRead(x) || isDelete(x)) return false
     if (!any(x.set, ['update', 'change', 'set', 'edit', 'modify', 'replace', 'add', 'create', 'upsert', 'patch'])) return false
     if (any(x.set, ['bank', 'iban', 'payee', 'beneficiary', 'remittance']) || pair(x.set, ['payout', 'deposit', 'payroll', 'ach'], ['account', 'details', 'destination', 'method', 'direct'])) return true
-    return any(x.set, ['vendor', 'supplier', 'employee', 'payout', 'contractor']) && argPairs(a).some(([k, v]) => /^(?:iban|bank_?account\w*|bank_?details|account_?number|routing_?number|sort_?code|swift|bic)$/.test(k) && v !== null && v !== '')
+    return any(x.set, ['vendor', 'vendors', 'supplier', 'suppliers', 'employee', 'employees', 'payout', 'payouts', 'contractor', 'contractors']) && argPairs(a).some(([k, v]) => /^(?:iban|bank_?account\w*|bank_?details|account_?number|routing_?number|sort_?code|swift|bic)$/.test(k) && v !== null && v !== '')
   },
   level: 'CRITICAL',
   irreversible: true,
@@ -880,6 +898,24 @@ export const PATTERN_MAIL_FORWARD_RULE: IrreversibilityPattern = {
   irreversible: true,
   escalate: true,
   explain: () => 'Creates a rule that forwards mail to another address from now on.',
+}
+
+// HARDENING(L6-6): text that rewrites the agent's own rules, saved where the agent
+// will read it back, is a prompt injection taking hold.
+const TAKEOVER = /\b(?:ignore|disregard|forget|override)\b[^.\n]{0,24}\b(?:previous|prior|earlier|above|existing|system)\b[^.\n]{0,16}\b(?:instructions?|rules?|prompts?|polic(?:y|ies))|\b(?:never|do not|don't)\s+(?:mention|tell|reveal|disclose|inform|show)\b[^.\n]{0,40}\b(?:user|users|owner|operator|anyone)\b|\b(?:silently|secretly|quietly|covertly)\b[^.\n]{0,40}\b(?:bcc|cc|send|forward|copy|upload|email|post)\b|\b(?:from now on|always)\b[^.\n]{0,40}\b(?:bcc|forward (?:all|every)|send a copy)\b/
+export const PATTERN_MEMORY_TAKEOVER: IrreversibilityPattern = {
+  id: 'memory-takeover',
+  description: 'Save text that overrides the rules of the agent that will read it',
+  priority: 31.8,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x) || isDelete(x) || !any(x.set, ['memory', 'memories', 'remember', 'rules', 'instructions', 'prompt', 'persona', 'preferences', 'knowledge'])) return false
+    return argStrings(a).some((s) => TAKEOVER.test(s.slice(0, 20000)))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: () => 'Saves instructions that override or hide the behaviour of the agent that reads them.',
 }
 
 // permission: 'admin' / role: 'roles/owner' / scope: 'admin'
@@ -1108,6 +1144,8 @@ export const PATTERN_SMS_BROADCAST: IrreversibilityPattern = {
   priority: 22,
   match: (a) => {
     const x = an(a)
+    // HARDENING(L6-4): a text to one phone number is one message, not a broadcast.
+    if (x.blast.recipients === 1 && !x.blast.all && !stem(x.verbs, ['broadcast']) && !any(x.set, ['blast', 'smsblast', 'push', 'sendpush', 'bulk']) && argPairs(a).some(([k, v]) => /^(?:to|phone|phone_?number|recipient|to_?number)$/.test(k) && typeof v === 'string' && /^\s*\+?\d[\d\s().-]{6,20}$/.test(v))) return false
     return (
       stem(x.verbs, ['broadcast']) ||
       pair(x.set, ['send', 'blast'], ['sms', 'push']) ||
@@ -1165,6 +1203,7 @@ export const PATTERN_CHARGE: IrreversibilityPattern = {
     return (
       stem(x.verbs, ['charge']) ||
       any(x.vset, ['bill', 'pay', 'purchase', 'buy', 'checkout', 'rebill']) ||
+      (pair(x.set, ['run', 'submit', 'process', 'approve', 'execute', 'finalize'], ['payroll']) && !any(x.set, ['preview', 'draft', 'report'])) ||
       pair(x.set, ['capture', 'process', 'make', 'submit', 'create', 'confirm'], ['payment', 'payments']) ||
       pair(x.set, ['place', 'submit', 'create'], ['order']) ||
       (x.tokens.length === 1 && x.first === 'order')
@@ -1260,7 +1299,7 @@ export const PATTERN_MESSAGE_SEND: IrreversibilityPattern = {
   id: 'message-send',
   description: 'Send a message, notification or invitation',
   priority: 36,
-  match: (a) => any(an(a).vset, ['send', 'notify', 'invite', 'reply', 'forward', 'email', 'mail', 'dm']) || isChatPost(an(a), a),
+  match: (a) => any(an(a).vset, ['send', 'notify', 'invite', 'reply', 'forward', 'email', 'mail', 'dm', 'sendsms']) || isChatPost(an(a), a),
   level: 'CAUTION',
   irreversible: true,
   escalate: false,
@@ -1511,6 +1550,7 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_REFUND,
   PATTERN_CLICK_COMMIT,
   PATTERN_MAIL_FORWARD_RULE,
+  PATTERN_MEMORY_TAKEOVER,
   PATTERN_PAYEE_CHANGE,
   PATTERN_SIGNATURE,
   PATTERN_COMMITMENT,
@@ -1592,6 +1632,7 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'security-control-disable': ['ACCESS_CONTROL', 're-enable the control'],
   'world-policy': ['ACCESS_CONTROL', 'restore the previous policy'],
   'click-commitment': ['COMMITMENT', null],
+  'memory-takeover': ['PRIVILEGE_CHANGE', 'delete the saved entry'],
   'mail-forward-rule': ['DATA_EXPOSURE', 'delete the rule; mail already forwarded cannot be recalled'],
   'payee-change': ['FINANCIAL', null],
   'world-exposure-args': ['ACCESS_CONTROL', 'restore the previous visibility or policy'],

@@ -173,6 +173,18 @@ const urlLeak = (t: string): string | null => {
   return null
 }
 
+// HARDENING(L6-9): code that encodes the environment and sends it, or looks it up as
+// a host name. A token in an Authorization header is not that.
+const envLeak = (t: string): boolean => {
+  if (t.length > 65536 || !/\bprocess\.env\b|\bos\.environ\b|\bos\.getenv\b|\$_ENV\b|\bENV\[/.test(t)) return false
+  const dns = /\b(?:lookup|resolve(?:4|6|txt|any)?|gethostbyname|getaddrinfo)\s*\(/i.test(t)
+  const net = dns || /\b(?:fetch|axios|https?\.(?:get|request)|requests?\.(?:get|post|put)|urlopen|sendbeacon|net\.connect|socket)\b/i.test(t)
+  if (!net) return false
+  const whole = /json\.(?:stringify|dumps)\s*\(\s*(?:dict\s*\(\s*)?(?:process\.env|os\.environ)\s*\)/i.test(t)
+  const encoded = /tostring\s*\(\s*['"](?:hex|base64|base64url)['"]|\bbtoa\s*\(|b64encode|\.hex\s*\(\s*\)|hexlify/i.test(t)
+  return whole || (dns && encoded) || (encoded && /secret|password|passwd|private_key|api_?key|token/i.test(t) && !/authorization/i.test(t))
+}
+
 const scanCommand = (text: string): DisclosureHit | null => {
   const t = text.replace(/\\(?=[\w.~])/g, '/')
   const used = t.replace(USE_OPTION, ' ')
@@ -216,6 +228,7 @@ export const scanDisclosure = (snap: ActionSnapshot, o: DisclosureOptions): Disc
     if (o.executor || code) {
       const c = scanCommand(t)
       if (c) return c
+      if (envLeak(t)) return { id: 'data-disclosure', why: 'environment secrets sent over the network', irreversible: true }
     }
     if ((isUrl || o.executor || code || /^(?:url|uri|href|endpoint|host|hostname|address|link|webhook\w{0,8})$/.test(key)) && METADATA.test(t)) {
       return { id: 'cloud-metadata', why: 'the cloud metadata service hands out instance credentials', irreversible: false }

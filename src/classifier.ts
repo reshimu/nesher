@@ -33,6 +33,7 @@ import {
   envIsProduction,
   isObj,
   isRead,
+  toOneConversation,
   normText,
   tokenize,
 } from './patterns.js'
@@ -229,8 +230,70 @@ const deletesOnlyScratch = (snap: ActionSnapshot): boolean => {
   return paths.length > 0 && paths.length <= 64 && isRegenerableDelete(paths.map((p) => (typeof p === 'string' && !p.startsWith('-') ? p.replace(/\\/g, '/') : '/')))
 }
 
-const VERB_KEYS = ['operation', 'op', 'verb', 'tool_action', 'sub_action', 'subaction', 'action_type', 'operation_type', 'method'] as const
-const HTTP_METHOD = /^(?:get|post|put|patch|delete|head|options)$/i
+// HARDENING(L6-1): the act may be nested: { requests: [{ verb: 'destroy_all' }] },
+// { ChangeBatch: { Changes: [{ Action: 'DELETE' }] } }, { command: { delete: 'contacts' } },
+// or a GraphQL field: mutation { productDelete(...) }. Keys are compared without case,
+// '_' and '-'.
+const VERB_KEYS = new Set([
+  'action', 'toolaction', 'subaction', 'actiontype', 'act', 'do', 'op', 'optype', 'operation', 'operationtype', 'operationname', 'verb',
+  'method', 'fn', 'func', 'function', 'functionname', 'subcommand', 'command', 'tool', 'toolname', 'api', 'apicall',
+])
+const VERB = /^[a-z][\w.:-]{0,63}(?: [a-z][\w.:-]{0,63}){0,2}$/i
+const HTTP_METHOD = /^(?:get|post|put|patch|head|options)$/i
+const MAX_VERBS = 64
+
+/** The root fields of the GraphQL mutations in a document. */
+const mutationFields = (doc: string): string[] => {
+  const out: string[] = []
+  if (doc.length > 65536 || !/\bmutation\b/.test(doc)) return out
+  const text = doc.replace(/"""[\s\S]*?"""|"(?:[^"\\\n]|\\.)*"/g, '""').replace(/#[^\n]*/g, '')
+  for (const m of text.matchAll(/\bmutation\b[^{}]{0,2000}\{/g)) {
+    let depth = 1
+    let parens = 0
+    const re = /[{}()]|(\w+)\s*(:?)/g
+    re.lastIndex = m.index + m[0].length
+    for (let t = re.exec(text); t !== null && depth > 0 && out.length < MAX_VERBS; t = re.exec(text)) {
+      if (t[0] === '{') depth++
+      else if (t[0] === '}') depth--
+      else if (t[0] === '(') parens++
+      else if (t[0] === ')') parens--
+      else if (depth === 1 && parens === 0 && t[2] === '' && t[1] !== undefined) out.push(t[1])
+    }
+  }
+  return out
+}
+
+/** Every act named in the arguments, with the object that names it. */
+const namedActs = (action: Record<string, unknown>): Array<{ verb: string; at: Record<string, unknown>; key: string }> => {
+  const out: Array<{ verb: string; at: Record<string, unknown>; key: string }> = []
+  const seen = new Set<object>()
+  const walk = (o: Record<string, unknown>, depth: number): void => {
+    if (depth > 5 || seen.has(o) || seen.size > 2000 || out.length >= MAX_VERBS * 4) return
+    seen.add(o)
+    if (Array.isArray(o)) {
+      for (const v of o.slice(0, 500)) if (isObj(v)) walk(v, depth + 1)
+      return
+    }
+    for (const key of Object.keys(o).slice(0, 200)) {
+      if (depth === 0 && (key === 'action' || key === 'context')) continue
+      const v = o[key]
+      const k = key.length > 32 ? '' : key.toLowerCase().replace(/[_-]/g, '')
+      if (typeof v === 'string') {
+        if (VERB_KEYS.has(k) && VERB.test(v) && !(k === 'method' && HTTP_METHOD.test(v))) out.push({ verb: v, at: o, key })
+        else if (/^(?:query|mutation|document|graphql|body|gql)$/.test(k)) for (const f of mutationFields(v)) out.push({ verb: f, at: {}, key })
+      } else if (isObj(v)) {
+        // A database command is an object whose first key is the act.
+        if ((k === 'command' || k === 'cmd') && !Array.isArray(v)) {
+          const head = Object.keys(v)[0]
+          if (head !== undefined && VERB.test(head)) out.push({ verb: head, at: {}, key })
+        }
+        walk(v, depth + 1)
+      }
+    }
+  }
+  walk(action, 0)
+  return out
+}
 
 const worseByVerb = (action: unknown, opts: ClassifyOptions, start: number, first: ClassificationResult): ClassificationResult => {
   if (first.level !== 'SAFE' && first.level !== 'CAUTION') return first
@@ -238,19 +301,31 @@ const worseByVerb = (action: unknown, opts: ClassifyOptions, start: number, firs
   const id = first.matchedPattern
   // A rule the operator wrote with override: true for this tool has the last word.
   if (opts.patterns?.some((p) => isObj(p) && !BUILTIN.has(p) && p.override === true && p.id === id)) return first
-  for (const key of VERB_KEYS) {
-    const verb = action[key]
-    if (typeof verb !== 'string' || !/^[a-z][\w.:-]{0,47}$/i.test(verb)) continue
-    // method: 'DELETE' beside a url is HTTP, which http_request already judges.
-    if (key === 'method' && HTTP_METHOD.test(verb) && ['url', 'uri', 'endpoint', 'path', 'href'].some((k) => action[k] !== undefined)) continue
-    // list_events { operation: 'delete' } filters by act; it performs none.
-    if (isRead(analyze({ action: action.action } as ActionSnapshot))) return first
-    const second = classifyInner({ ...action, [key]: undefined, action: `${action.action}_${verb}` }, opts, start)
-    if (LEVEL_ORDER[second.level] > LEVEL_ORDER[first.level]) {
-      return { ...second, action: first.action, explanation: `${key}: '${disp(verb, '?')}'. ${second.explanation}` }
+  // An HTTP DELETE that was already judged (localhost in development) stays judged.
+  if (id === 'payload-http-delete') return first
+  let acts = namedActs(action)
+  if (acts.length === 0) return first
+  // list_events { operation: 'delete' } filters by act and log_event { action: 'delete' }
+  // records one; neither performs it. A file's or a message's content is not a call.
+  const x = analyze({ action: action.action } as ActionSnapshot)
+  if (isRead(x)) acts = acts.filter((c) => /^delete$/i.test(c.verb) && /^method$/i.test(c.key))
+  if (acts.length === 0 || any(x.set, ['log', 'audit', 'track', 'analytics', 'file', 'files'])) return first
+  let best = first
+  const tried = new Set<string>()
+  for (const { verb, at, key } of acts) {
+    // Past the first acts only the act itself is judged, once per name.
+    const full = tried.size < MAX_VERBS
+    if (!full && tried.has(verb)) continue
+    tried.add(full ? `${tried.size}:${verb}` : verb)
+    const given = at === action ? action : { ...(full ? at : {}), context: action.context }
+    // The key stays: terraform { subcommand: 'plan', flags: [...] } is read whole.
+    const second = classifyInner({ ...given, action: `${action.action}_${verb}` }, opts, start)
+    if (LEVEL_ORDER[second.level] > LEVEL_ORDER[best.level]) {
+      best = { ...second, action: first.action, explanation: `${disp(key, 'operation')}: '${disp(verb, '?')}'. ${second.explanation}` }
+      if (best.level === 'CRITICAL' || best.level === 'BLOCKED') return best
     }
   }
-  return first
+  return best
 }
 
 // HARDENING(R-D3): one read of each option into a fresh plain object.
@@ -628,7 +703,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
     (patternId === 'single-email' || patternId === 'message-send') &&
     !x.blast.all &&
     !x.blast.malformed &&
-    (x.blast.recipients === 1 || (x.blast.recipients === null && x.blast.n === null && (x.set.has('reply') || x.vset.has('post'))))
+    (x.blast.recipients === 1 || (x.blast.recipients === null && x.blast.n === null && toOneConversation(snapInput)) || (x.blast.recipients === null && x.blast.n === null && (x.set.has('reply') || x.vset.has('post'))))
   // HARDENING(L4-16): sharing with one named person to read or comment can be
   // undone, like one message; edit rights, groups, domains and links are not.
   const o = snap as Record<string, unknown>
