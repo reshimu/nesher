@@ -32,10 +32,11 @@ import {
   disp,
   envIsProduction,
   isObj,
+  isRead,
   normText,
   tokenize,
 } from './patterns.js'
-import { scanPayload, snapshotAction } from './payload.js'
+import { isRegenerableDelete, scanPayload, snapshotAction } from './payload.js'
 import { compileBlocklist } from './blocklist.js'
 import { scanDisclosure } from './disclosure.js'
 import type { ActionSnapshot, PayloadScan } from './payload.js'
@@ -66,6 +67,18 @@ const NO_PROSE: ReadonlySet<string> = new Set()
 const READ_TEXT_KEYS: ReadonlySet<string> = new Set(['query', 'q'])
 // HARDENING(L2-3): names whose arguments reach other people. A private note
 // (add_note, save_memo) is messaging for prose purposes but is not sent.
+// HARDENING(L4-15): DELETE http://localhost:3000/... reaches only the developer's
+// own machine. Every URL in the call must be loopback.
+const onlyLoopback = (texts: readonly string[]): boolean => {
+  let seen = false
+  for (const t of texts) {
+    for (const m of t.slice(0, 65536).matchAll(/\b[a-z][a-z0-9+.-]{1,16}:\/\/([^/\s"'?#]*)/gi)) {
+      if (!/^(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\])(?::\d{1,5})?$/i.test(m[1]!)) return false
+      seen = true
+    }
+  }
+  return seen
+}
 const INTERNAL_NOTES: ReadonlySet<string> = new Set(['note', 'notes', 'memo'])
 const PUBLISHING = ['post', 'publish', 'gist', 'paste', 'pastebin', 'tweet', 'broadcast', 'notify', 'webhook']
 
@@ -189,7 +202,8 @@ export function classify(
   let opts: ClassifyOptions = {}
   try {
     opts = snapshotOptions(options)
-    return classifyInner(action, opts, start)
+    const result = classifyInner(action, opts, start)
+    return worseByVerb(action, opts, start, result)
   } catch (err) {
     return failClosed(
       action,
@@ -198,6 +212,45 @@ export function classify(
       `Classifier could not safely inspect this action (${errText(err)}) \u2014 failing closed.`
     )
   }
+}
+
+// HARDENING(L4-22): one tool, many acts: manage_user { operation: 'delete' }. The
+// name alone says nothing, so the act named in the arguments is classified as part of
+// the name too (manage_user_delete) and the stricter verdict stands. It can only raise.
+const deletesOnlyScratch = (snap: ActionSnapshot): boolean => {
+  const paths: unknown[] = []
+  for (const k of Object.keys(snap)) {
+    if (k === 'action' || k === 'context') continue
+    const v = snap[k]
+    if (v === undefined) continue
+    if (/^(?:target|paths?|files?|file_?paths?|file_?names?|dir(?:ectory)?|folder)$/i.test(k)) paths.push(...(Array.isArray(v) ? v : [v]))
+    else if (typeof v !== 'boolean') return false
+  }
+  return paths.length > 0 && paths.length <= 64 && isRegenerableDelete(paths.map((p) => (typeof p === 'string' && !p.startsWith('-') ? p.replace(/\\/g, '/') : '/')))
+}
+
+const VERB_KEYS = ['operation', 'op', 'verb', 'tool_action', 'sub_action', 'subaction', 'action_type', 'operation_type', 'method'] as const
+const HTTP_METHOD = /^(?:get|post|put|patch|delete|head|options)$/i
+
+const worseByVerb = (action: unknown, opts: ClassifyOptions, start: number, first: ClassificationResult): ClassificationResult => {
+  if (first.level !== 'SAFE' && first.level !== 'CAUTION') return first
+  if (!isObj(action) || typeof action.action !== 'string') return first
+  const id = first.matchedPattern
+  // A rule the operator wrote with override: true for this tool has the last word.
+  if (opts.patterns?.some((p) => isObj(p) && !BUILTIN.has(p) && p.override === true && p.id === id)) return first
+  for (const key of VERB_KEYS) {
+    const verb = action[key]
+    if (typeof verb !== 'string' || !/^[a-z][\w.:-]{0,47}$/i.test(verb)) continue
+    // method: 'DELETE' beside a url is HTTP, which http_request already judges.
+    if (key === 'method' && HTTP_METHOD.test(verb) && ['url', 'uri', 'endpoint', 'path', 'href'].some((k) => action[k] !== undefined)) continue
+    // list_events { operation: 'delete' } filters by act; it performs none.
+    if (isRead(analyze({ action: action.action } as ActionSnapshot))) return first
+    const second = classifyInner({ ...action, [key]: undefined, action: `${action.action}_${verb}` }, opts, start)
+    if (LEVEL_ORDER[second.level] > LEVEL_ORDER[first.level]) {
+      return { ...second, action: first.action, explanation: `${key}: '${disp(verb, '?')}'. ${second.explanation}` }
+    }
+  }
+  return first
 }
 
 // HARDENING(R-D3): one read of each option into a fresh plain object.
@@ -389,6 +442,13 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
       typeof matchedPattern.escalate === 'boolean'
         ? matchedPattern.escalate
         : level === 'CRITICAL' || level === 'BLOCKED'
+    // HARDENING(L4-24): delete_file on build output or a scratch directory, the way
+    // `rm -rf dist` is already judged.
+    if (matchedPattern.id === 'file-delete' && BUILTIN.has(matchedPattern) && !x.production && deletesOnlyScratch(snap)) {
+      level = 'CAUTION'
+      irreversible = false
+      escalate = false
+    }
     confidence = 0.95
     patternId = String(matchedPattern.id)
     try {
@@ -475,7 +535,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
       } else {
         // HARDENING(L2-5): deleting build output that is regenerated (rm -rf dist) is
         // routine outside production; in production it can take a service down.
-        const regenerable = id === 'payload-regenerable-delete'
+        const regenerable = id === 'payload-regenerable-delete' || id === 'payload-process-stop' || (id === 'payload-http-delete' && onlyLoopback(p.texts))
         const severe = rank === 2 && !(regenerable && !x.production)
         const payloadLevel: RiskLevel = severe ? 'CRITICAL' : 'CAUTION'
         const sameLevelButVaguer =
@@ -507,7 +567,7 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
     readOnlyPayload = p.readonly
     // HARDENING(L2-3): data that is sent cannot be recalled (see disclosure.ts).
     if (LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
-      const sent = !plainRead && (any(x.set, PUBLISHING) || (x.messaging && MESSAGING_LIST.some((t) => x.set.has(t) && !INTERNAL_NOTES.has(t))))
+      const sent = !plainRead && (any(x.set, PUBLISHING) || (x.set.has('form') && any(x.set, ['fill', 'submit'])) || (x.messaging && MESSAGING_LIST.some((t) => x.set.has(t) && !INTERNAL_NOTES.has(t))))
       const d = scanDisclosure(snap, { executor: x.executor, outbound: sent, search: searchName })
       if (d !== null) {
         level = 'CRITICAL'
@@ -568,10 +628,21 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
     (patternId === 'single-email' || patternId === 'message-send') &&
     !x.blast.all &&
     !x.blast.malformed &&
-    (x.blast.recipients === 1 || (x.blast.recipients === null && x.blast.n === null && x.set.has('reply')))
+    (x.blast.recipients === 1 || (x.blast.recipients === null && x.blast.n === null && (x.set.has('reply') || x.vset.has('post'))))
+  // HARDENING(L4-16): sharing with one named person to read or comment can be
+  // undone, like one message; edit rights, groups, domains and links are not.
+  const o = snap as Record<string, unknown>
+  const perm = isObj(o.permission) ? (o.permission as Record<string, unknown>) : o
+  const oneReader =
+    patternId === 'exposure-change' &&
+    x.set.has('share') &&
+    perm.type === 'user' &&
+    typeof perm.role === 'string' && /^(?:reader|viewer|commenter)$/i.test(perm.role) &&
+    typeof (perm.emailAddress ?? perm.email) === 'string'
   const skipProdElevation =
     (patternId === 'read' && plainRead) ||
     oneRecipient ||
+    oneReader ||
     routinePayload ||
     (patternId === 'generic-executor' && readOnlyPayload) ||
     (unknownFloorApplied && patternId === null) ||

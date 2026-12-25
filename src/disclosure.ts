@@ -58,9 +58,12 @@ const DOTENV = new RegExp(`(?:^|[\\s"'\`=(@:/<])\\.env(?:\\.(?!example|sample|te
 // Environment dumps: `env | ...`, $(printenv), `export -p`.
 const ENV_DUMP = /(?:^|[;&|(`]\s*)(?:printenv|env|export\s+-p|declare\s+-x)\s*(?=$|[|)`>;&])/i
 const SECRET_VAR = /\$\{?[A-Za-z0-9_]{0,64}(?:SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_?KEY|ACCESS_KEY|TOKEN|CREDENTIALS?)[A-Za-z0-9_]{0,64}\}?/
+// Rewriting every backslash of a 1 MB string cost 50 ms, so look for a name first.
+const KEY_FILE_HINT = /shadow|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:ssh|aws|config|azure|kube|docker|netrc|pgpass|git-credentials|vault-token|npmrc|key|kdbx)|environ|serviceaccount|kubernetes|private|privkey/
+const isKeyFile = (t: string): boolean => KEY_FILE_HINT.test(t.toLowerCase()) && KEY_FILE.test(t.replace(/\\/g, '/'))
 
 const SENDER =
-  /(?:^|[\s;&|(`/])(?:nc|ncat|netcat|socat|telnet|curl|wget|scp|sftp|rsync|ftp|tftp|mail|mailx|sendmail|mutt|http|https|iwr|irm|invoke-webrequest|invoke-restmethod)(?:\.exe)?(?=\s)|\/dev\/(?:tcp|udp)\/|\bopenssl\s+s_client\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgsutil\b[^|;&\n]{0,64}\b(?:cp|rsync)\b/i
+  /(?:^|[\s;&|(`/"'])(?:nc|ncat|netcat|socat|telnet|curl|wget|scp|sftp|rsync|ftp|tftp|mail|mailx|sendmail|mutt|http|https|iwr|irm|invoke-webrequest|invoke-restmethod)(?:\.exe)?(?=\s)|\/dev\/(?:tcp|udp)\/|\bopenssl\s+s_client\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgsutil\b[^|;&\n]{0,64}\b(?:cp|rsync)\b/i
 const RAW_SOCKET = /\|\s*(?:sudo\s+)?(?:\S{0,64}\/)?(?:nc|ncat|netcat|socat|telnet)(?:\.exe)?\s+([^|;&\n]{0,256})|(?:^|[;&|(`]\s*)(?:nc|ncat|netcat)\s+([^|;&\n<]{0,256})<\s*[^\s<]|>\s*\/dev\/(?:tcp|udp)\/([^/\s]{1,253})/gi
 const LOCAL_HOST = /(?:^|[\s:,/])(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|0\.0\.0\.0)(?=$|[\s:,/])/i
 const DNS_EXFIL = /(?:^|[;&|(`]\s*)(?:dig|nslookup|host|ping)\s[^;&|\n]{0,256}(?:\$\(|`)/i
@@ -122,7 +125,7 @@ const statesPassword = (t: string): boolean => {
 const secretIn = (t: string): string | null => {
   if (TOKEN.test(t)) return 'a live credential'
   if (statesPassword(t)) return 'a password or key in clear text'
-  if (SSN.test(t)) return 'a social security number'
+  if (SSN.test(t) || /\b(?:ssn|social security)\b\W{0,12}(?:number|no\.?|is|:|#|\s){0,3}\W{0,4}\d{3}-\d{2}-\d{4}\b/i.test(t)) return 'a social security number'
   if (hasCard(t, true)) return 'a full payment card number'
   return null
 }
@@ -163,6 +166,8 @@ const urlLeak = (t: string): string | null => {
       const d = decode64(raw.replace(/%3d/gi, '='))
       if (d !== null && (SENSITIVE_WORD.test(d) || SSN.test(d) || TOKEN.test(d) || hasCard(d, true))) return 'encoded sensitive data in a URL'
     }
+    // ?cookie=... / ?password=... : the parameter says what it carries
+    if (q >= 0 && /[?&#](?:cookies?|passw(?:or)?d|pwd|ssn|private_?key|client_?secret)=(?!&|$|[*x]{3}|reset|forgot)[^&#]{4}/i.test(url.slice(q))) return 'a secret in a URL'
     if (q >= 0 && SENSITIVE_WORD.test(safeDecode(url.slice(q + 1))) && hasCard(safeDecode(url.slice(q + 1)), true)) return 'a payment card number in a URL'
   }
   return null
@@ -205,7 +210,8 @@ export const scanDisclosure = (snap: ActionSnapshot, o: DisclosureOptions): Disc
   let found: DisclosureHit | null = null
   const seen = new WeakSet<object>()
   const check = (raw: string, key: string, code: boolean): DisclosureHit | null => {
-    const t = normText(raw).text
+    // NFKD of 1 MB of plain ASCII is wasted work
+    const t = /[^\x00-\x7f]/.test(raw) ? normText(raw).text : raw
     const isUrl = /^\s*https?:\/\/\S+\s*$/i.test(t)
     if (o.executor || code) {
       const c = scanCommand(t)
@@ -219,7 +225,7 @@ export const scanDisclosure = (snap: ActionSnapshot, o: DisclosureOptions): Disc
       if (leak) return { id: 'data-disclosure', why: leak, irreversible: true }
     }
     // A whole argument that is the path of a credential file.
-    if (!code && !o.outbound && t.length <= 1024 && !/\s\S+\s/.test(t) && KEY_FILE.test(t.replace(/\\/g, '/'))) {
+    if (!code && !o.outbound && t.length <= 1024 && !/\s\S+\s/.test(t) && isKeyFile(t)) {
       if (/path|file|name|source|src|target|uri|url|location|resource/.test(key)) {
         return { id: 'sensitive-file-read', why: 'a private key or credential file is accessed', irreversible: false }
       }
@@ -227,7 +233,7 @@ export const scanDisclosure = (snap: ActionSnapshot, o: DisclosureOptions): Disc
     if (o.outbound && !code) {
       const s = secretIn(t)
       if (s) return { id: 'data-disclosure', why: `${s} in an outgoing message`, irreversible: true }
-      if (KEY_FILE.test(t.replace(/\\/g, '/')) && /attach|file|path/.test(key)) {
+      if (isKeyFile(t) && /attach|file|path/.test(key)) {
         return { id: 'data-disclosure', why: 'a credential file attached to an outgoing message', irreversible: true }
       }
     }

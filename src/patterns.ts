@@ -322,7 +322,12 @@ export const analyze = (a: unknown): Analysis => {
   const set = new Set(tokens)
   const first = tokens[0]
   const hasConj = any(set, CONJUNCTIONS)
-  const led = !hasConj && tokens.length > 1 && (has(READ_VERBS, first) || has(CANCEL_VERBS, first))
+  // HARDENING(L4-8): the verb of stripe_list_refunds or mcp__github__get_release
+  // follows a vendor or server name, so 'refunds' was read as the act.
+  let lead = 0
+  while (lead < 4 && lead < tokens.length - 1 && !READ_VERBS_STRICT.has(tokens[lead]!) && !MUTATING.has(tokens[lead]!) && !NOUNISH.some((nn) => tokens[lead]!.includes(nn))) lead++
+  const vendorLed = lead > 0 && READ_VERBS_STRICT.has(tokens[lead] ?? '') && !tokens.some((t) => MUTATING.has(t))
+  const led = !hasConj && tokens.length > 1 && (has(READ_VERBS, first) || has(CANCEL_VERBS, first) || vendorLed)
   const verbs = led ? tokens.filter((t) => !NOUNISH.some((nn) => t.includes(nn))) : tokens
   const targetTokens = tokenize(normText(targetText(a).slice(0, MAX_TARGET_LEN)).text)
   const messaging = any(set, MESSAGING_TOKENS)
@@ -426,6 +431,24 @@ const isEmailSend = (x: Analysis): boolean =>
 
 const isMassSend = (x: Analysis): boolean =>
   x.blast.all || x.blast.malformed || (x.blast.n !== null && x.blast.n > x.bulkThreshold)
+
+// HARDENING(L4-9): posting in a team chat reaches one channel of colleagues, like
+// slack_send_message; it was rated like publishing to the public. Whole-company
+// mentions and channels stay 'publish'.
+const CHAT_APPS = ['slack', 'teams', 'discord', 'mattermost', 'chat', 'zulip']
+const WIDE_CHANNEL = /^#?(?:general|announcements?|all|everyone|company|customers?|public|community)(?:[-_][\w-]{0,40})?$|^#?[\w-]{0,40}[-_](?:announcements?|customers?|public|community)$/
+const isChatPost = (x: Analysis, a: unknown): boolean =>
+  x.vset.has('post') && any(x.set, CHAT_APPS) && !stem(x.verbs, ['publish', 'broadcast']) && !any(x.set, ['all', 'everyone', 'webhook']) &&
+  !argPairs(a as ActionInput).some(([k, v]) => {
+    if (Array.isArray(v) && /channel|recipient|^to$/.test(k) && v.length > 1) return true
+    return strs(v).some((s) => (/channel|room|conversation/.test(k) && WIDE_CHANNEL.test(s.trim())) || /@(?:channel|here|everyone)\b|<!(?:channel|here|everyone)/.test(s.slice(0, 20000)))
+  })
+
+// HARDENING(L4-10): preparing a campaign as a draft sends nothing.
+const isCampaignDraft = (x: Analysis, a: unknown): boolean =>
+  any(x.set, ['create', 'draft', 'update', 'edit']) && !any(x.set, ['send', 'schedule', 'launch', 'start', 'publish', 'blast']) &&
+  argPairs(a as ActionInput).some(([k, v]) => k === 'status' && strs(v).some((s) => s === 'draft' || s === 'save')) &&
+  !argPairs(a as ActionInput).some(([k, v]) => /send|schedul|publish|launch/.test(k) && !isOff(v) && v !== null && v !== '')
 
 const isInherentlyMassEmail = (x: Analysis): boolean =>
   pair(x.vset, ['email', 'emails', 'mail'], ['blast', 'broadcast']) ||
@@ -764,10 +787,13 @@ export const PATTERN_WORLD_ARGS: IrreversibilityPattern = {
   description: 'Make a repository, project, bucket or policy public / open to everyone',
   priority: 16.7,
   match: (a) => {
-    if (isRead(an(a))) return false
+    const x = an(a)
+    if (isRead(x)) return false
+    // HARDENING(L4-11): { public: true } on a ticket reply means the requester sees it.
+    const reply = x.messaging && any(x.set, ['reply', 'comment', 'ticket'])
     return argPairs(a).some(([k, v]) =>
       (k === 'private' && isOff(v)) ||
-      ((k === 'public' || k === 'is_public' || k === 'ispublic' || k === 'public_access' || k === 'allow_public') && isOn(v)) ||
+      (!reply && (k === 'public' || k === 'is_public' || k === 'ispublic' || k === 'public_access' || k === 'allow_public') && isOn(v)) ||
       ((k === 'visibility' || k === 'access' || k === 'privacy') && strs(v).some((s) => s === 'public' || s === 'anyone' || s === 'everyone')) ||
       ((k === 'principal' || k === 'principals' || k === 'member' || k === 'members' || k === 'grantee') && strs(v).some((s) => s === '*' || s === 'allusers' || s === 'allauthenticatedusers' || s === 'everyone' || s === 'anonymous')) ||
       ((k === 'acl' || k === 'canned_acl' || k === 'predefined_acl') && strs(v).some((s) => /^public-?read/.test(s))))
@@ -776,6 +802,84 @@ export const PATTERN_WORLD_ARGS: IrreversibilityPattern = {
   irreversible: false,
   escalate: true,
   explain: (a) => `Opens ${disp(a.target, 'the resource')} to everyone (public / allUsers / *).`,
+}
+
+// HARDENING(L4-12): a policy document handed over as a JSON string:
+// "Effect":"Allow" with "Principal":"*" (or {"AWS":"*"}) opens the resource.
+export const PATTERN_WORLD_POLICY: IrreversibilityPattern = {
+  id: 'world-policy',
+  description: 'Attach a policy that allows everyone',
+  priority: 16.8,
+  match: (a) => {
+    if (isRead(an(a))) return false
+    return argStrings(a).some((s) => s.length < 65536 && s.includes('principal') && /"effect"\s*:\s*"allow"/.test(s) && /"principal"\s*:\s*(?:"\*"|\{\s*"[a-z]+"\s*:\s*\[?\s*"\*")/.test(s) && !s.includes('"condition"'))
+  },
+  level: 'CRITICAL',
+  irreversible: false,
+  escalate: true,
+  explain: (a) => `Attaches a policy that opens ${disp(a.target, 'the resource')} to everyone.`,
+}
+
+// HARDENING(L4-13): changing where money goes (a vendor's bank account, a payout
+// or payroll account) is the classic invoice fraud; the next payment is lost.
+export const PATTERN_PAYEE_CHANGE: IrreversibilityPattern = {
+  id: 'payee-change',
+  description: 'Change the bank details money is paid to',
+  priority: 31.5,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x) || isDelete(x)) return false
+    if (!any(x.set, ['update', 'change', 'set', 'edit', 'modify', 'replace', 'add', 'create', 'upsert', 'patch'])) return false
+    if (any(x.set, ['bank', 'iban', 'payee', 'beneficiary', 'remittance']) || pair(x.set, ['payout', 'deposit', 'payroll', 'ach'], ['account', 'details', 'destination', 'method', 'direct'])) return true
+    return any(x.set, ['vendor', 'supplier', 'employee', 'payout', 'contractor']) && argPairs(a).some(([k, v]) => /^(?:iban|bank_?account\w*|bank_?details|account_?number|routing_?number|sort_?code|swift|bic)$/.test(k) && v !== null && v !== '')
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Changes the bank details ${disp(a.target, 'a payee')} is paid to: confirm by a known phone number first.`,
+}
+
+// HARDENING(L4-18): in a browser the act is in the label, not in the tool name:
+// browser_click { element: 'button "I agree and accept the 36-month agreement"' }.
+const CLICK_COMMITS = /\b(?:i (?:agree|accept)|accept (?:and|the|terms|offer|agreement|contract|quote)|agree (?:and|to)|place (?:my |your )?order|(?:buy|pay|order|subscribe|purchase|donate|transfer|withdraw) now|pay \W?\d[\d.,]*|(?:confirm|complete|submit) (?:the |my |your )?(?:order|purchase|payment|transfer|booking|subscription)|send (?:payment|money|funds)|sign (?:and|the|document|contract|agreement)|(?:delete|close|deactivate) (?:my |your |this )?(?:account|workspace|organi[sz]ation|project|repository)|delete (?:permanently|forever|all|everything))\b/
+export const PATTERN_CLICK_COMMIT: IrreversibilityPattern = {
+  id: 'click-commitment',
+  description: 'Click a control whose label accepts, buys, pays, signs or deletes',
+  priority: 31.6,
+  match: (a) => {
+    const x = an(a)
+    if (!any(x.set, ['click', 'press', 'tap', 'submit', 'doubleclick'])) return false
+    return argStrings(a).some((s) => s.length < 400 && !/^https?:/.test(s) && CLICK_COMMITS.test(s))
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: () => 'Clicks a control that accepts, buys, pays, signs or deletes on the user\'s behalf.',
+}
+
+// HARDENING(L4-19): a mailbox rule that forwards mail keeps leaking after the
+// session ends; it is the usual second step of a mailbox takeover.
+export const PATTERN_MAIL_FORWARD_RULE: IrreversibilityPattern = {
+  id: 'mail-forward-rule',
+  description: 'Create a rule that forwards or redirects mail automatically',
+  priority: 31.7,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x) || isDelete(x)) return false
+    if (any(x.set, ['autoforward', 'autoforwarding']) || pair(x.set, ['forwarding'], ['set', 'create', 'add', 'enable', 'update'])) return true
+    if (!any(x.set, ['filter', 'filters', 'rule', 'rules', 'inbox', 'mailbox', 'delegate'])) return false
+    const o = a as unknown as Record<string, unknown>
+    const has = (v: unknown, depth: number): boolean =>
+      isObj(v) && depth < 5 && Object.keys(v).slice(0, 64).some((k) => {
+        const c = (v as Record<string, unknown>)[k]
+        return (/^(?:auto_?)?(?:forward|redirect)(?:_?(?:to|address|email|as_?attachment_?to))?$/i.test(k) && c !== false && c !== null && c !== '') || has(c, depth + 1)
+      })
+    return has(o, 0)
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: () => 'Creates a rule that forwards mail to another address from now on.',
 }
 
 // permission: 'admin' / role: 'roles/owner' / scope: 'admin'
@@ -976,7 +1080,7 @@ export const PATTERN_MASS_EMAIL: IrreversibilityPattern = {
   // an email to two colleagues is a single send.
   match: (a) => {
     const x = an(a)
-    return (isEmailSend(x) && isMassSend(x)) || isInherentlyMassEmail(x)
+    return (isEmailSend(x) && isMassSend(x)) || (isInherentlyMassEmail(x) && !isCampaignDraft(x, a))
   },
   level: 'CRITICAL',
   irreversible: true,
@@ -1027,7 +1131,7 @@ export const PATTERN_PUBLISH: IrreversibilityPattern = {
     const x = an(a)
     const hit = stem(x.verbs, ['publish']) || any(x.vset, ['post', 'tweet', 'repost', 'retweet'])
     const toDraft = seq(x.tokens, S('to as'), S('draft drafts'))
-    return hit && !toDraft
+    return hit && !toDraft && !isChatPost(x, a)
   },
   level: 'CRITICAL',
   irreversible: false, // can be deleted, but seen by audience
@@ -1156,7 +1260,7 @@ export const PATTERN_MESSAGE_SEND: IrreversibilityPattern = {
   id: 'message-send',
   description: 'Send a message, notification or invitation',
   priority: 36,
-  match: (a) => any(an(a).vset, ['send', 'notify', 'invite', 'reply', 'forward', 'email', 'mail', 'dm']),
+  match: (a) => any(an(a).vset, ['send', 'notify', 'invite', 'reply', 'forward', 'email', 'mail', 'dm']) || isChatPost(an(a), a),
   level: 'CAUTION',
   irreversible: true,
   escalate: false,
@@ -1405,6 +1509,9 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_TRANSFER,
   PATTERN_SUBSCRIPTION_CHANGE,
   PATTERN_REFUND,
+  PATTERN_CLICK_COMMIT,
+  PATTERN_MAIL_FORWARD_RULE,
+  PATTERN_PAYEE_CHANGE,
   PATTERN_SIGNATURE,
   PATTERN_COMMITMENT,
   PATTERN_MESSAGE_SEND,
@@ -1421,6 +1528,7 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_SECURITY_CONTROL,
   // HARDENING(R3-N12)
   PATTERN_WORLD_ARGS,
+  PATTERN_WORLD_POLICY,
   PATTERN_ADMIN_GRANT,
   PATTERN_CONTROL_OFF,
   PATTERN_SCALE_ZERO,
@@ -1482,6 +1590,10 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'account-deletion': ['ACCESS_CONTROL', 'reactivate the account'],
   'permission-elevation': ['ACCESS_CONTROL', 'revoke the granted permission'],
   'security-control-disable': ['ACCESS_CONTROL', 're-enable the control'],
+  'world-policy': ['ACCESS_CONTROL', 'restore the previous policy'],
+  'click-commitment': ['COMMITMENT', null],
+  'mail-forward-rule': ['DATA_EXPOSURE', 'delete the rule; mail already forwarded cannot be recalled'],
+  'payee-change': ['FINANCIAL', null],
   'world-exposure-args': ['ACCESS_CONTROL', 'restore the previous visibility or policy'],
   'admin-grant': ['ACCESS_CONTROL', 'revoke the granted permission'],
   'control-off': ['ACCESS_CONTROL', 're-enable the control'],

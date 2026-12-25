@@ -894,8 +894,8 @@ const scanStrictSystem = (cmd: string, rest: readonly string[], flags: readonly 
 }
 
 // HARDENING(L2-5): relative directories that a build or install recreates.
-const REGENERABLE = S('node_modules dist build out coverage .next .nuxt .turbo .cache .parcel-cache .pytest_cache .mypy_cache .ruff_cache __pycache__ .gradle .tox .nyc_output .svelte-kit .angular htmlcov')
-const isRegenerableDelete = (rest: readonly string[]): boolean => {
+const REGENERABLE = S('node_modules dist build out coverage .next .nuxt .turbo .cache .parcel-cache .pytest_cache .mypy_cache .ruff_cache __pycache__ .gradle .tox .nyc_output .svelte-kit .angular htmlcov tmp .tmp temp')
+export const isRegenerableDelete = (rest: readonly string[]): boolean => {
   const paths = rest.filter((w) => !w.startsWith('-'))
   return (
     paths.length > 0 &&
@@ -904,6 +904,14 @@ const isRegenerableDelete = (rest: readonly string[]): boolean => {
       return p.replace(/^\.\//, '').split('/').some((seg) => REGENERABLE.has(seg))
     })
   )
+}
+
+const isRegenerableFind = (rest: readonly string[]): boolean => {
+  if (!rest.includes('rm') && !rest.includes('-delete')) return false
+  const root = rest[0] ?? ''
+  if (/^[/~$-]|\.\.|:/.test(root)) return false
+  const names = rest.filter((_w, i) => rest[i - 1] === '-name')
+  return names.length > 0 && names.every((n) => REGENERABLE.has(n)) && !rest.some((w) => w === '-o' || w === '-or' || w === '!' || w === '-not')
 }
 
 // HARDENING(L2-4). Works on lower-cased text; scanText spells the upper-case curl
@@ -958,6 +966,10 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
   const rest = words.slice(i + 1)
   const flags = rest.filter((w) => w.startsWith('-'))
   const bases = words.map(baseName)
+  // find . -name __pycache__ -exec rm -r {} +
+  if (words[0] === 'find' && isRegenerableFind(words.slice(1))) return [2, 'payload-regenerable-delete', 'find ... rm of regenerated build output in payload', false, true]
+  // HARDENING(L4-15): stopping one's own dev server; a process can be started again.
+  if ((cmd === 'pkill' || cmd === 'killall') && !wrapped && loose && rest.length > 0 && !rest.includes('-1') && !rest.some((w) => w === '-u' || w === '--uid' || w === '.' || w === '-v')) return [2, 'payload-process-stop', `'${cmd}' in command payload`, false, true]
   if (cmd === 'rm' && !wrapped && isRegenerableDelete(rest)) return [2, 'payload-regenerable-delete', 'rm of regenerated build output in payload', false, true]
   if (cmd === 'rm' || (wrapped && bases.includes('rm'))) {
     if (loose || flags.length > 0 || bases.some((w) => /^-[a-z]*[rf]/.test(w))) return [2, 'payload-shell-destructive', 'rm in command payload']
@@ -990,6 +1002,8 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
     // (terraform apply -destroy, aws s3 sync --delete, heroku apps:destroy,
     // firebase firestore:delete, rails db:drop), resets of a database
     // (supabase db reset, prisma migrate reset) and compose down -v.
+    // HARDENING(L4-14): a plan only shows what would happen.
+    if ((cmd === 'terraform' || cmd === 'tofu') && rest.find((w) => !w.startsWith('-')) === 'plan') return 'readonly'
     if (flags.some((f) => f === '-destroy' || f === '--destroy' || f === '--delete' || f === '--delete-removed')) return [2, 'payload-shell-destructive', cmd + ' destroy/delete flag in payload']
     if (rest.some((w) => w.includes(':') && !w.includes('/') && w.split(':').some((p) => SUB_DESTRUCTIVE.has(p) || p === 'reset'))) return [2, 'payload-shell-destructive', 'destructive ' + cmd + ' subcommand in payload']
     if (rest.includes('reset') && rest.some((w) => w === 'db' || w === 'database' || w === 'migrate')) return [2, 'payload-shell-destructive', cmd + ' database reset in payload']
@@ -999,6 +1013,11 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
     // count is routine (scaling to zero is caught above).
     if (rest.includes('rollout') && rest.some((w) => w === 'status' || w === 'history')) return 'readonly'
     if (rest.includes('scale') && /^[1-9]\d*$/.test(valueAfter(rest, '--replicas') ?? '')) return [1, 'payload-shell-write', cmd + ' scale to a non-zero count in payload', false, true]
+    // HARDENING(L4-14): gcloud puts the verb last: 'run services describe' reads.
+    if (cmd === 'gcloud') {
+      const verb = rest.filter((w) => !w.startsWith('-')).find((w) => w === 'describe' || w === 'list' || SUB_WRITE.has(w) && w !== 'run')
+      if (verb === 'describe' || verb === 'list') return 'readonly'
+    }
     if (rest.some((w) => SUB_WRITE.has(w))) return [1, 'payload-shell-write', `${cmd} write subcommand in payload`]
     if (rest.some((w) => CLI_READ_SUB.has(w) || w.startsWith('describe-') || w.startsWith('list-') || w.startsWith('get-'))) return 'readonly'
     return null
@@ -1258,6 +1277,26 @@ const snapCli = (snap: ActionSnapshot): string | null => {
   return null
 }
 
+const ARGV_KEYS = ['argv', 'args', 'arguments', 'flags', 'options']
+const SUBCOMMAND_KEYS = ['subcommand', 'sub_command', 'command', 'cmd', 'operation', 'verb']
+// The command line of a CLI tool given in pieces, or null when any piece is not a
+// plain word (then every string is scanned on its own, as before).
+const cliArgv = (snap: ActionSnapshot): string[] | null => {
+  const words: string[] = []
+  let list = false
+  for (const k of [...SUBCOMMAND_KEYS, ...ARGV_KEYS]) {
+    const v = snap[k]
+    if (v === undefined) continue
+    if (Array.isArray(v)) {
+      list = true
+      if (v.length > 256) return null
+      for (const w of v) words.push(typeof w === 'string' ? w : '\u0000')
+    } else if (typeof v === 'string' && !ARGV_KEYS.includes(k)) words.push(v)
+    else return null
+  }
+  return list && words.length > 0 && words.every((w) => /^[\w@%+=:,./~*-]{1,256}$/.test(w)) ? words : null
+}
+
 /**
  * Scan a classify() snapshot's payload. For an executor every string is
  * scanned, and the strings in command position (target, the action itself,
@@ -1287,7 +1326,17 @@ export const scanPayload = (
   // When the tool *is* a CLI ({action:'git', target:'push --force'}) the payload is
   // only the argument list; re-read it with the CLI name in front.
   const cli = executor ? snapCli(snap) : null
+  // HARDENING(L4-20): { subcommand: 'plan', flags: ['-destroy'] } or argv
+  // ['run', 'services', 'describe'] is one command line; word by word, '-destroy'
+  // and 'run' looked like commands of their own.
+  const argv = cli !== null ? cliArgv(snap) : null
+  const inArgv = new Set(argv ?? [])
+  if (argv !== null) hit = worse(hit, scanText(`${cli} ${argv.join(' ')}`, true).hit)
   for (const t of texts) {
+    if (inArgv.has(t)) {
+      if (codeSet.has(t)) codeStrings++
+      continue
+    }
     const loose = executor && cmdSet.has(t)
     // HARDENING(L2-6): a lone web address handed to a tool is an address, not code
     // (docs.python.org/...#shutil.rmtree). Only a method override in it acts.

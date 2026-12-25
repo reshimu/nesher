@@ -280,7 +280,7 @@ describe('regression (documented behaviour)', () => {
   const cjsPath = fileURLToPath(new URL('../dist/index.cjs', import.meta.url))
   it.skipIf(!existsSync(cjsPath))('R16 packaging: the CommonJS build exports the same API and gives the same verdicts', () => {
     const cjs = createRequire(import.meta.url)(cjsPath) as typeof import('./index.js')
-    expect(Object.keys(cjs).sort()).toEqual(['Nesher', 'classify', 'defaultPatterns'])
+    expect(Object.keys(cjs).sort()).toEqual(['Nesher', 'classify', 'defaultPatterns', 'toolCall'])
     expect(cjs.defaultPatterns.length).toBe(defaultPatterns.length)
     const cases: ActionInput[] = [
       { action: 'read' }, { action: 'delete', target: 'x' }, { action: 'delete', target: 'x', context: { count: 4200, environment: 'production' } },

@@ -26,6 +26,27 @@ import type {
   NesherConfig,
 } from './types.js'
 
+/**
+ * HARDENING(L4-22): build classify()'s input from an agent's tool call.
+ *
+ * NESHER reads arguments beside the tool name, so an argument that is itself called
+ * `action` or `context` used to be overwritten and never seen: a mail filter's
+ * `action: { forward: ... }`, or `manage_user { action: 'delete' }`. They are kept as
+ * `tool_action` and `tool_context`.
+ *
+ * @example classify(toolCall('manage_user', { action: 'delete', id: 7 }, 'production'),
+ *   { thresholds: { environment: 'production' } })
+ */
+export const toolCall = (tool: string, args?: object | null, environment?: string): ActionInput => {
+  const given = isObj(args) && !Array.isArray(args) ? (args as Record<string, unknown>) : { args }
+  const out: Record<string, unknown> = { ...given }
+  if (given.action !== undefined) out.tool_action = given.action
+  if (given.context !== undefined) out.tool_context = given.context
+  out.action = tool
+  out.context = environment === undefined ? {} : { environment }
+  return out as unknown as ActionInput
+}
+
 const errMessage = (err: unknown): string => {
   try {
     const m = (err as { message?: unknown } | null)?.message
