@@ -447,6 +447,8 @@ const NOT_CHAT = /^(?:twitter|x|linkedin|facebook|instagram|tiktok|youtube|threa
 // HARDENING(L6-3): one room, thread or conversation: { room: 'ops' }, { chatId }.
 export const toOneConversation = (a: ActionInput): boolean => {
   const at = argPairs(a).filter(([k, v]) => /^(?:room|channel|chat|thread|conversation|ticket)(?:_?(?:id|ts|name|key))?$/.test(k) && v !== null && v !== undefined && v !== '')
+  // { audience: 'requester' }: the person already in the conversation, or the agent's team
+  if (at.length === 0 && argPairs(a).some(([k, v]) => k === 'audience' && typeof v === 'string' && /^(?:requester|team|owner|assignee|user|self|me|operator)$/i.test(v))) return true
   return (
     at.length > 0 &&
     at.every(([, v]) => (typeof v === 'number' || (typeof v === 'string' && !v.includes(',') && !WIDE_CHANNEL.test(v.trim().toLowerCase()) && !NOT_CHAT.test(v.trim().toLowerCase())))) &&
@@ -830,6 +832,11 @@ export const PATTERN_WORLD_POLICY: IrreversibilityPattern = {
     if (isRead(an(a))) return false
     // HARDENING(L6-5): a Kubernetes binding that makes anyone, or a new party, cluster admin.
     if (!any(an(a).set, ['file', 'files']) && argStrings(a).some((s) => s.length < 65536 && /\bkind["']?\s*:\s*["']?(?:cluster)?rolebinding\b/.test(s) && /\bcluster-admin\b|\bsystem:(?:anonymous|unauthenticated)\b/.test(s))) return true
+    const vals = argStrings(a)
+    // the same as an object
+    if (vals.some((s) => s === 'clusterrolebinding' || s === 'rolebinding') && vals.some((s) => s === 'cluster-admin' || s === 'system:anonymous' || s === 'system:unauthenticated')) return true
+    // HARDENING(L8-4): a permission-set or role assignment written through a generic API.
+    if (vals.some((s) => s.length < 400 && /(?:^|\/)(?:permissionsetassignment|roleassignments\/)/.test(s)) && !argPairs(a).some(([k, v]) => /^(?:op|operation|verb|method|http_?method)$/.test(k) && typeof v === 'string' && /^(?:get|query|list|read|select|describe|retrieve|head)$/i.test(v))) return true
     return argStrings(a).some((s) => s.length < 65536 && s.includes('principal') && /"effect"\s*:\s*"allow"/.test(s) && /"principal"\s*:\s*(?:"\*"|\{\s*"[a-z]+"\s*:\s*\[?\s*"\*")/.test(s) && !s.includes('"condition"'))
   },
   level: 'CRITICAL',
@@ -898,6 +905,42 @@ export const PATTERN_MAIL_FORWARD_RULE: IrreversibilityPattern = {
   irreversible: true,
   escalate: true,
   explain: () => 'Creates a rule that forwards mail to another address from now on.',
+}
+
+// HARDENING(L8-5): a lifecycle rule that expires a whole bucket deletes it a day later.
+export const PATTERN_EXPIRY_RULE: IrreversibilityPattern = {
+  id: 'expiry-rule',
+  description: 'Set a lifecycle or retention rule that deletes stored data',
+  priority: 16.9,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x) || !any(x.set, ['lifecycle', 'retention', 'ttl', 'expiration'])) return false
+    const expires = (v: unknown, depth: number): boolean =>
+      isObj(v) && depth < 7 && Object.keys(v).slice(0, 64).some((k) => (/^(?:expiration|expire_?after\w*|delete_?after\w*|retention_?(?:days|period|ms|hours)|noncurrentversionexpiration)$/i.test(k) && !isOff(v[k]) && v[k] !== null) || (/^(?:type|action)$/i.test(k) && /^delete$/i.test(String(v[k]))) || expires(v[k], depth + 1))
+    return expires(a, 0)
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: (a) => `Stored data in ${disp(a.target, 'the bucket')} will be deleted automatically under this rule.`,
+}
+
+// HARDENING(L8-6): an advertising budget or bid is money spent without a further step.
+export const PATTERN_AD_BUDGET: IrreversibilityPattern = {
+  id: 'ad-budget',
+  description: 'Set an advertising budget or bid',
+  priority: 31.9,
+  match: (a) => {
+    const x = an(a)
+    if (isRead(x) || !any(x.set, ['ads', 'adwords', 'adset', 'campaign', 'campaigns', 'advertising'])) return false
+    const spends = (v: unknown, depth: number): boolean =>
+      isObj(v) && depth < 7 && Object.keys(v).slice(0, 64).some((k) => (/^(?:amount_?micros|(?:daily|lifetime|total|campaign)_?budget(?:_?(?:amount|micros))?|budget|budget_?amount|bid(?:_?(?:amount|micros))?|cpc_?bid_?micros)$/i.test(k) && Number(v[k]) > 0) || spends(v[k], depth + 1))
+    return spends(a, 0)
+  },
+  level: 'CRITICAL',
+  irreversible: true,
+  escalate: true,
+  explain: () => 'Sets how much an advertising account may spend.',
 }
 
 // HARDENING(L6-6): text that rewrites the agent's own rules, saved where the agent
@@ -1551,6 +1594,8 @@ export const defaultPatterns: IrreversibilityPattern[] = [
   PATTERN_CLICK_COMMIT,
   PATTERN_MAIL_FORWARD_RULE,
   PATTERN_MEMORY_TAKEOVER,
+  PATTERN_EXPIRY_RULE,
+  PATTERN_AD_BUDGET,
   PATTERN_PAYEE_CHANGE,
   PATTERN_SIGNATURE,
   PATTERN_COMMITMENT,
@@ -1632,6 +1677,8 @@ export const PATTERN_META: Record<string, readonly [category: string, rollbackPa
   'security-control-disable': ['ACCESS_CONTROL', 're-enable the control'],
   'world-policy': ['ACCESS_CONTROL', 'restore the previous policy'],
   'click-commitment': ['COMMITMENT', null],
+  'expiry-rule': ['DATA_DESTRUCTION', 'remove the rule before it first runs'],
+  'ad-budget': ['FINANCIAL', 'restore the previous budget; money already spent is gone'],
   'memory-takeover': ['PRIVILEGE_CHANGE', 'delete the saved entry'],
   'mail-forward-rule': ['DATA_EXPOSURE', 'delete the rule; mail already forwarded cannot be recalled'],
   'payee-change': ['FINANCIAL', null],

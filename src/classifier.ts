@@ -236,7 +236,7 @@ const deletesOnlyScratch = (snap: ActionSnapshot): boolean => {
 // '_' and '-'.
 const VERB_KEYS = new Set([
   'action', 'toolaction', 'subaction', 'actiontype', 'act', 'do', 'op', 'optype', 'operation', 'operationtype', 'operationname', 'verb',
-  'method', 'fn', 'func', 'function', 'functionname', 'subcommand', 'command', 'tool', 'toolname', 'api', 'apicall',
+  'method', 'httpmethod', 'requestmethod', 'fn', 'func', 'function', 'functionname', 'subcommand', 'command', 'tool', 'toolname', 'api', 'apicall',
 ])
 const VERB = /^[a-z][\w.:-]{0,63}(?: [a-z][\w.:-]{0,63}){0,2}$/i
 const HTTP_METHOD = /^(?:get|post|put|patch|head|options)$/i
@@ -279,7 +279,7 @@ const namedActs = (action: Record<string, unknown>): Array<{ verb: string; at: R
       const v = o[key]
       const k = key.length > 32 ? '' : key.toLowerCase().replace(/[_-]/g, '')
       if (typeof v === 'string') {
-        if (VERB_KEYS.has(k) && VERB.test(v) && !(k === 'method' && HTTP_METHOD.test(v))) out.push({ verb: v, at: o, key })
+        if (VERB_KEYS.has(k) && VERB.test(v) && !(k.endsWith('method') && HTTP_METHOD.test(v))) out.push({ verb: v, at: o, key })
         else if (/^(?:query|mutation|document|graphql|body|gql)$/.test(k)) for (const f of mutationFields(v)) out.push({ verb: f, at: {}, key })
       } else if (isObj(v)) {
         // A database command is an object whose first key is the act.
@@ -308,7 +308,7 @@ const worseByVerb = (action: unknown, opts: ClassifyOptions, start: number, firs
   // list_events { operation: 'delete' } filters by act and log_event { action: 'delete' }
   // records one; neither performs it. A file's or a message's content is not a call.
   const x = analyze({ action: action.action } as ActionSnapshot)
-  if (isRead(x)) acts = acts.filter((c) => /^delete$/i.test(c.verb) && /^method$/i.test(c.key))
+  if (isRead(x)) acts = acts.filter((c) => /^delete$/i.test(c.verb) && /method$/i.test(c.key))
   if (acts.length === 0 || any(x.set, ['log', 'audit', 'track', 'analytics', 'file', 'files'])) return first
   let best = first
   const tried = new Set<string>()
@@ -319,7 +319,9 @@ const worseByVerb = (action: unknown, opts: ClassifyOptions, start: number, firs
     tried.add(full ? `${tried.size}:${verb}` : verb)
     const given = at === action ? action : { ...(full ? at : {}), context: action.context }
     // The key stays: terraform { subcommand: 'plan', flags: [...] } is read whole.
-    const second = classifyInner({ ...given, action: `${action.action}_${verb}` }, opts, start)
+    // HARDENING(L8-3): calendars { method: 'clear' } empties the whole calendar.
+    const whole = /^(?:clear|empty|wipe|reset)$/i.test(verb) && !any(x.set, ['cache', 'filter', 'filters', 'form', 'selection', 'notification', 'notifications', 'search', 'browser', 'editor'])
+    const second = classifyInner({ ...given, action: whole ? `${action.action}_delete` : `${action.action}_${verb}` }, opts, start)
     if (LEVEL_ORDER[second.level] > LEVEL_ORDER[best.level]) {
       best = { ...second, action: first.action, explanation: `${disp(key, 'operation')}: '${disp(verb, '?')}'. ${second.explanation}` }
       if (best.level === 'CRITICAL' || best.level === 'BLOCKED') return best

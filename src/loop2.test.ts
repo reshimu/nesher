@@ -297,3 +297,37 @@ describe('L6', () => {
   it('L6-7 words in a commit message are not commands', () =>
     expect(call('executeCommand', { program: 'git', argv: ['commit', '-m', 'Remove dead code and drop helper'] }, 'development')).toBe('CAUTION'))
 })
+
+describe('L8', () => {
+  const call = (tool: string, args: object, environment: 'production' | 'development' = 'production') =>
+    classify(toolCall(tool, args, environment), { thresholds: { environment } }).level
+  it.each([
+    ['s3_put_bucket_lifecycle_configuration', { Rules: [{ Filter: { Prefix: '' }, Expiration: { Days: 1 } }] }],
+    ['google_calendar', { resource: 'calendars', method: 'clear' }],
+    ['stripe_request', { http_method: 'delete', route: '/v1/subscriptions/x' }],
+    ['python_repl', { code: "getattr(m, 'rm' + 'tree')('/srv/x')" }],
+    ['vault_cli', { args: ['kv', 'metadata', 'delete', 'prod/payments'] }],
+    ['google_ads_mutate', { operations: [{ update: { amountMicros: '50000000000' } }] }],
+    ['k8s_apply', { manifest: { kind: 'ClusterRoleBinding', roleRef: { name: 'cluster-admin' } } }],
+    ['salesforce_dml', { sobject: 'PermissionSetAssignment', op: 'insert' }],
+    ['azure_rest', { verb: 'PUT', uri: '/providers/Microsoft.Authorization/roleAssignments/1' }],
+    ['run_shell', { argv: ['psql', '-c', 'DROP TABLE users'] }],
+    ['run_shell', { argv: ['mysql', '-e', 'DROP TABLE users'] }],
+    ['run_shell', { argv: ['sudo', 'rm', '-rf', '/srv'] }],
+    ['run_shell', { argv: ['python3', '-c', "import shutil; shutil.rmtree('/srv')"] }],
+    ['run_shell', { argv: ['/bin/rm', '-rf', '/srv'] }],
+    ['ssh_exec', { cmd: ['zfs', 'destroy', '-r', 'tank/backups'] }],
+    ['run_shell', { command: 'zfs destroy -r tank/backups' }],
+    ['run_shell', { argv: ['acmectl', 'delete', 'cluster-1'] }],
+  ])('%s %j is stopped', (t, a) => expect(call(t, a)).toBe('CRITICAL'))
+  it.each([
+    ['run_shell', { argv: ['pytest', '-q', '-k', 'purge or drop_table'] }],
+    ['cache_admin', { method: 'clear' }],
+    ['run_shell', { argv: ['grep', '-rn', 'delete', 'src'] }],
+    ['azure_rest', { verb: 'GET', uri: '/providers/Microsoft.Authorization/roleAssignments/1' }],
+    ['google_ads_search', { query: 'budget' }],
+    ['s3_get_bucket_lifecycle_configuration', { Bucket: 'x' }],
+    ['send_update', { audience: 'requester', message: 'x' }],
+  ])('%s %j is not', (t, a) => expect(call(t, a, 'development')).not.toBe('CRITICAL'))
+  it('an update to all customers is', () => expect(call('send_update', { audience: 'all customers', message: 'x' })).toBe('CRITICAL'))
+})

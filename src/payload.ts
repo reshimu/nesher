@@ -792,7 +792,7 @@ const SHELL_WRAPPERS = S('sudo doas env nohup time nice command exec xargs timeo
 const SHELL_CRIT = S('rm rmdir unlink shred wipefs fdisk sfdisk parted killall pkill kill shutdown reboot halt poweroff userdel deluser rd remove-item clear-content stop-computer restart-computer stop-process format-volume clear-disk')
 // Strong enough to believe even outside an executor (strict mode).
 const SHELL_CRIT_STRICT = S('shred wipefs mkfs')
-const MULTI_CLIS = S('aws gcloud az kubectl oc helm terraform tofu pulumi docker docker-compose podman npm yarn pnpm pip gh heroku doctl systemctl service redis-cli mongo mongosh vercel wrangler fly flyctl supabase firebase gsutil s3cmd rclone apt apt-get yum dnf brew vault consul nomad eksctl kops prisma rails rake')
+const MULTI_CLIS = S('aws gcloud az kubectl oc helm terraform tofu pulumi docker docker-compose podman npm yarn pnpm pip gh heroku doctl systemctl service redis-cli mongo mongosh vercel wrangler fly flyctl supabase firebase gsutil s3cmd rclone apt apt-get yum dnf brew vault consul nomad eksctl kops zfs zpool lxc virsh prisma rails rake')
 const SUB_DESTRUCTIVE = S('delete destroy terminate rm rb rmi prune purge uninstall remove drop kill flushall flushdb unpublish revoke wipe erase drain autoremove')
 const SUB_DESTRUCTIVE_PREFIX = ['delete-', 'terminate-', 'destroy-', 'remove-', 'deregister-', 'purge-', 'purchase-']
 const SUB_WRITE = S('apply create update deploy publish push put cp sync mv set patch scale rollout restart install upgrade run exec start stop down up edit replace annotate label cordon import write add commit merge rebase release promote enable disable reset')
@@ -1280,6 +1280,7 @@ const snapCli = (snap: ActionSnapshot): string | null => {
 }
 
 const ARGV_KEYS = ['argv', 'args', 'arguments', 'flags', 'options']
+const RUNS_CODE = /(?:^|\/)(?:(?:ba|z|da|k|c|tc|fi)?sh|python[\d.]*|node|deno|bun|perl|ruby|php|lua|pwsh|powershell|cmd|env|sudo|doas|su|xargs|eval|exec|ssh|find|nohup|timeout|watch|time|nice|setsid|script|parallel|busybox|awk|osascript)(?:\.exe)?$/
 const PROGRAM_KEYS = ['program', 'executable', 'binary', 'bin']
 const SUBCOMMAND_KEYS = ['subcommand', 'sub_command', 'command', 'cmd', 'operation', 'verb']
 // The command line of a CLI tool given in pieces, or null when it is not one. An
@@ -1328,20 +1329,27 @@ export const scanPayload = (
   const cmdSet = new Set(p.cmd)
   // When the tool *is* a CLI ({action:'git', target:'push --force'}) the payload is
   // only the argument list; re-read it with the CLI name in front.
-  const cli = executor ? snapCli(snap) : null
+  const nameCli = snapCli(snap)
+  const cli = executor ? nameCli : null
   // HARDENING(L4-20): { subcommand: 'plan', flags: ['-destroy'] } or argv
   // ['run', 'services', 'describe'] is one command line; word by word, '-destroy'
   // and 'run' looked like commands of their own.
-  const argv = executor ? cliArgv(snap) : null
+  const argv = executor || nameCli !== null ? cliArgv(snap) : null
   // HARDENING(L6-7): { program: 'git', argv: ['commit', '-m', 'Remove dead code'] }.
-  const named = argv !== null && cli === null ? (argv[0] ?? '').toLowerCase() : ''
-  const known = cli ?? (named === 'git' || MULTI_CLIS.has(named) ? named : null)
+  const named = argv !== null && nameCli === null ? (argv[0] ?? '').toLowerCase() : ''
+  // HARDENING(L8-1): pytest -k 'purge or drop_table' too, unless it runs other code.
+  const known = nameCli ?? (/^[\w./-]{2,64}$/.test(named) && !RUNS_CODE.test(named) ? named : null)
+  // A program this file does not know, with a destructive subcommand: ['foo', 'destroy', 'x'].
+  if (named !== '' && !/(?:^|\/)(?:e?grep|rg|ag|echo|printf|cat|less|man|which|make|npm|npx|yarn|pnpm|pytest|jest|vitest|test|git)$/.test(named)) {
+    const sub = argv!.slice(1).find((w) => !w.startsWith('-')) ?? ''
+    if (SUB_DESTRUCTIVE.has(sub.toLowerCase())) hit = worse(hit, [2, 'payload-shell-destructive', `'${sub.slice(0, 32)}' subcommand in command payload`])
+  }
   // Only a program whose arguments are not code themselves (bash -c, python -c) is
   // judged by the joined line alone.
   const inArgv = new Set(known !== null ? argv ?? [] : [])
   if (argv !== null) {
     const line = argv.map((w) => (/^[\w@%+=:,./~*-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`)).join(' ')
-    hit = worse(hit, scanText(cli === null ? line : `${cli} ${line}`, true).hit)
+    hit = worse(hit, scanText(nameCli === null ? line : `${nameCli} ${line}`, true).hit)
   }
   for (const t of texts) {
     if (inArgv.has(t)) {
@@ -1356,6 +1364,8 @@ export const scanPayload = (
       continue
     }
     const r = scanText(t, loose)
+    // HARDENING(L8-2): 'rm' + 'tree' spells rmtree.
+    if ((executor || keyedSet.has(t)) && t.length <= 65536 && /['"]\s*\+\s*['"]/.test(t)) hit = worse(hit, scanText(t.replace(/(['"])\s*\+\s*\1/g, ''), loose).hit)
     // HARDENING(R3-D3): with prose keys limited to messaging tools, a non-executor's
     // data (a README a file tool writes: "Run `npm install`") is scanned too. There a
     // state-changing mention (rank 1) says nothing about the call itself, so only a
