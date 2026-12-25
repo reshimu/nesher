@@ -21,6 +21,7 @@ import {
   ANALYSIS,
   BUILTIN,
   MAX_ACTION_LEN,
+  MESSAGING_TOKENS,
   PATTERN_META,
   SCANNED_READ_TOKENS,
   WRITE_VERBS,
@@ -36,6 +37,7 @@ import {
 } from './patterns.js'
 import { scanPayload, snapshotAction } from './payload.js'
 import { compileBlocklist } from './blocklist.js'
+import { scanDisclosure } from './disclosure.js'
 import type { ActionSnapshot, PayloadScan } from './payload.js'
 
 // ─── Risk Level Ordering ──────────────────────────────────────────────────────
@@ -59,8 +61,13 @@ const elevateLevel = (level: RiskLevel): RiskLevel => {
   }
 }
 
+const MESSAGING_LIST: readonly string[] = [...MESSAGING_TOKENS]
 const NO_PROSE: ReadonlySet<string> = new Set()
 const READ_TEXT_KEYS: ReadonlySet<string> = new Set(['query', 'q'])
+// HARDENING(L2-3): names whose arguments reach other people. A private note
+// (add_note, save_memo) is messaging for prose purposes but is not sent.
+const INTERNAL_NOTES: ReadonlySet<string> = new Set(['note', 'notes', 'memo'])
+const PUBLISHING = ['post', 'publish', 'gist', 'paste', 'pastebin', 'tweet', 'broadcast', 'notify', 'webhook']
 
 /** HARDENING(R-FP2 prose): default thresholds.proseKeys. */
 export const DEFAULT_PROSE_KEYS: readonly string[] = ['title', 'body', 'description', 'text', 'message', 'comment', 'summary', 'content', 'subject', 'note', 'notes']
@@ -466,7 +473,11 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
         confidence = 0.9
         rollbackPath = null
       } else {
-        const payloadLevel: RiskLevel = rank === 2 ? 'CRITICAL' : 'CAUTION'
+        // HARDENING(L2-5): deleting build output that is regenerated (rm -rf dist) is
+        // routine outside production; in production it can take a service down.
+        const regenerable = id === 'payload-regenerable-delete'
+        const severe = rank === 2 && !(regenerable && !x.production)
+        const payloadLevel: RiskLevel = severe ? 'CRITICAL' : 'CAUTION'
         const sameLevelButVaguer =
           LEVEL_ORDER[payloadLevel] === LEVEL_ORDER[level] &&
           (patternId === null || patternId === 'generic-executor')
@@ -474,8 +485,8 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
           level = payloadLevel
           patternId = id
           confidence = 0.9
-          irreversible = rank === 2
-          escalate = rank === 2
+          irreversible = severe
+          escalate = severe
           rollbackPath = id === 'payload-schema-change' && rank === 1 ? 'apply the down-migration' : null
           category =
             id === 'payload-schema-change'
@@ -489,11 +500,27 @@ function classifyInner(action: unknown, opts: ClassifyOptions, start: number): C
                     : 'CODE_EXECUTION'
           heuristicUnknown = false
           routinePayload = routine === true
-          explanation = `'${disp(rawAction, '?')}' carries a ${rank === 2 ? 'destructive' : 'state-changing'} payload: ${why}.`
+          explanation = `'${disp(rawAction, '?')}' carries a ${severe ? 'destructive' : 'state-changing'} payload: ${why}.`
         }
       }
     }
     readOnlyPayload = p.readonly
+    // HARDENING(L2-3): data that is sent cannot be recalled (see disclosure.ts).
+    if (LEVEL_ORDER[level] < LEVEL_ORDER.CRITICAL) {
+      const sent = !plainRead && (any(x.set, PUBLISHING) || (x.messaging && MESSAGING_LIST.some((t) => x.set.has(t) && !INTERNAL_NOTES.has(t))))
+      const d = scanDisclosure(snap, { executor: x.executor, outbound: sent, search: searchName })
+      if (d !== null) {
+        level = 'CRITICAL'
+        patternId = d.id
+        category = 'DATA_EXPOSURE'
+        irreversible = d.irreversible
+        escalate = true
+        confidence = 0.9
+        rollbackPath = d.irreversible ? 'rotate the exposed credential; sent data cannot be recalled' : null
+        heuristicUnknown = false
+        explanation = `'${disp(rawAction, '?')}' exposes sensitive data: ${d.why}.`
+      }
+    }
     if (patternId === 'generic-executor') {
       if (p.empty) explanation += ' No payload was supplied to inspect.'
       else if (readOnlyPayload) explanation += ' Payload recognised as read-only.'

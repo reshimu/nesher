@@ -893,6 +893,50 @@ const scanStrictSystem = (cmd: string, rest: readonly string[], flags: readonly 
   return null
 }
 
+// HARDENING(L2-5): relative directories that a build or install recreates.
+const REGENERABLE = S('node_modules dist build out coverage .next .nuxt .turbo .cache .parcel-cache .pytest_cache .mypy_cache .ruff_cache __pycache__ .gradle .tox .nyc_output .svelte-kit .angular htmlcov')
+const isRegenerableDelete = (rest: readonly string[]): boolean => {
+  const paths = rest.filter((w) => !w.startsWith('-'))
+  return (
+    paths.length > 0 &&
+    paths.every((p) => {
+      if (/^[\/~$]|\.\.|[*?$[]|:/.test(p)) return false
+      return p.replace(/^\.\//, '').split('/').some((seg) => REGENERABLE.has(seg))
+    })
+  )
+}
+
+// HARDENING(L2-4). Works on lower-cased text; scanText spells the upper-case curl
+// flags that upload, write or set a method in their long form first.
+const isPlainFetch = (cmd: string, rest: readonly string[]): boolean => {
+  if (cmd === 'wget') {
+    if (rest.some((w) => /^--(post|method|body|input|output|directory|recursive|mirror)/.test(w) || /^-[a-z]*[rmpi]/.test(w))) return false
+    return rest.some((w, i) => w === '--spider' || /^-[a-z]*o-$/.test(w) || (/^-[a-z]*o$/.test(w) && (rest[i + 1] === '-' || rest[i + 1] === '/dev/null')))
+  }
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i]!
+    if (w === '--request' || w.startsWith('--request=')) {
+      const m = w === '--request' ? rest[++i] : w.slice(10)
+      if (m !== 'get' && m !== 'head' && m !== 'options') return false
+    } else if (/^--(data|form|json|upload-file|config|remote-name|dump-header|cookie-jar|quote|mail-|trace|libcurl|output-dir|stderr)/.test(w)) return false
+    else if (w === '--output' || /^-[a-z]*o$/.test(w)) {
+      const f = rest[++i]
+      if (f !== '/dev/null' && f !== '-') return false
+    } else if (w.startsWith('--output') || /^-[a-z]*o.|^-[a-z]*[dkc]/.test(w)) {
+      // -k / -c: insecure TLS or a cookie jar; -d: a request body.
+      return false
+    }
+  }
+  return true
+}
+
+// Lower-casing merges -F (form) with -f, -T (upload) with -t, -X with -x.
+const CURL_FLAG: Readonly<Record<string, string>> = { F: '--form', T: '--upload-file', K: '--config', O: '--remote-name', D: '--dump-header', X: '--request' }
+const spellCurlFlags = (text: string): string =>
+  text.replace(/\bcurl(?:\.exe)?\s[^;|\n]{0,4096}/g, (seg) =>
+    seg.replace(/(^|\s)-([a-zA-Z]{0,12}?)([FTKODX])(?=\S{0,256}(?:\s|$))/g, (_m, sp: string, pre: string, f: string) => `${sp}${pre === '' ? '' : `-${pre} `}${CURL_FLAG[f]!} `)
+  )
+
 /**
  * One shell command segment -> [rank, id, why] | "readonly" | null.
  * `loose`: the string is a command handed to an executor. `leading`: the segment
@@ -914,6 +958,7 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
   const rest = words.slice(i + 1)
   const flags = rest.filter((w) => w.startsWith('-'))
   const bases = words.map(baseName)
+  if (cmd === 'rm' && !wrapped && isRegenerableDelete(rest)) return [2, 'payload-regenerable-delete', 'rm of regenerated build output in payload', false, true]
   if (cmd === 'rm' || (wrapped && bases.includes('rm'))) {
     if (loose || flags.length > 0 || bases.some((w) => /^-[a-z]*[rf]/.test(w))) return [2, 'payload-shell-destructive', 'rm in command payload']
   }
@@ -988,6 +1033,9 @@ const scanShellSegment = (seg: string, loose: boolean, leading: boolean): Payloa
     if (flags.some((f) => /^-[a-z]*r/.test(f)) || rest.includes('777') || rest.includes('000')) return [2, 'payload-shell-destructive', `recursive ${cmd} in payload`]
     return [1, 'payload-shell-write', `${cmd} in payload`]
   }
+  // HARDENING(L2-4): a plain GET / HEAD that writes no file only reads
+  // (curl -sI https://api/health halted every health check in production).
+  if ((cmd === 'curl' || cmd === 'wget') && !wrapped && isPlainFetch(cmd, rest)) return 'readonly'
   if (cmd === 'mv' || cmd === 'cp' || cmd === 'tee' || cmd === 'sed' || cmd === 'curl' || cmd === 'wget' || cmd === 'touch' || cmd === 'mkdir' || cmd === 'ln') return [1, 'payload-shell-write', `'${cmd}' in command payload`]
   if (SHELL_READONLY.has(cmd) && !wrapped) return 'readonly'
   return null
@@ -1036,7 +1084,8 @@ const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
   const norm = depth > 0 ? raw : normText(raw).text
   // HARDENING(R3-I08): git branch -D (force) and -d (merged only) differ only in case.
   const cased = /\bbranch\b/.test(norm) ? norm.replace(/(^|\s)-[a-zA-Z]*D[a-zA-Z]*(?=\s|$)/g, '$1--force-delete') : norm
-  const lowered = cased
+  // HARDENING(L2-4): the same for curl's upper-case flags.
+  const lowered = (depth === 0 && cased.includes('curl') ? spellCurlFlags(cased) : cased)
     .toLowerCase()
     .replace(/\\x([0-9a-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
   let hit: PayloadHit | null = null
@@ -1118,6 +1167,8 @@ const scanText = (raw: string, loose: boolean, depth = 0): TextScan => {
       leading = false
     }
   }
+  // HARDENING(L2-5): after `cd /srv/app` the relative path is not the workspace's.
+  if (hit !== null && (hit as PayloadHit)[1] === 'payload-regenerable-delete' && /\b(cd|pushd)\s+[/~$"']|\bcd\s+\S*\.\./.test(t)) hit = [2, 'payload-shell-destructive', 'rm in command payload']
   // Recognised as read-only when it reads as SQL reads or as allow-listed shell.
   if (shellRead && shellSaw) {
     sawCode = true
@@ -1238,6 +1289,12 @@ export const scanPayload = (
   const cli = executor ? snapCli(snap) : null
   for (const t of texts) {
     const loose = executor && cmdSet.has(t)
+    // HARDENING(L2-6): a lone web address handed to a tool is an address, not code
+    // (docs.python.org/...#shutil.rmtree). Only a method override in it acts.
+    if (!keyedSet.has(t) && /^https?:\/\/[^\s;|`$<>"']+$/i.test(t) && !/[?&]_method=/i.test(t)) {
+      if (codeSet.has(t)) codeStrings++
+      continue
+    }
     const r = scanText(t, loose)
     // HARDENING(R3-D3): with prose keys limited to messaging tools, a non-executor's
     // data (a README a file tool writes: "Run `npm install`") is scanned too. There a
